@@ -8,7 +8,7 @@
 from __future__ import annotations
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
@@ -3118,3 +3118,84 @@ def detect_candlestick_patterns(klines: list[KlineData]) -> list[str]:
             patterns.append("🔴 三连阴(弱势)")
 
     return patterns
+
+
+# ============================================================
+# TD Sequential（汤姆·迪马克 九转序列 / 序列低九·高九）
+# ============================================================
+
+@dataclass
+class TDSequentialResult:
+    """TD Sequential 结构计数结果（九转序列）。
+
+    buy_counts / sell_counts：逐日运行中的结构计数（封顶 9，与同花顺/通达信九转数字一致）。
+    buy_nines / sell_nines：已完成「9」的 bar 索引（每个连续段只记首个到 9 的位置）。
+    cur_buy / cur_sell：最新一根 bar 的运行计数（0 = 当前无进行中的结构）。
+    """
+    buy_counts: list[int] = field(default_factory=list)
+    sell_counts: list[int] = field(default_factory=list)
+    buy_nines: list[int] = field(default_factory=list)
+    sell_nines: list[int] = field(default_factory=list)
+    cur_buy: int = 0
+    cur_sell: int = 0
+
+
+def td_sequential(closes: list[float]) -> TDSequentialResult:
+    """汤姆·迪马克 TD Sequential 结构计数（九转序列），纯价格、仅依赖收盘价序列。
+
+    规则（买入结构 / 序列低9）：逐日比较「收盘价 vs 4 根前收盘价」——
+        close[i] < close[i-4] → 买入结构计数 +1（连续累计）
+        否则 → 计数清零重来
+    连续数到 9 记为一次「低9」（下跌动能衰竭、短线反弹的潜在信号）。
+    卖出结构 / 高9 完全对称：close[i] > close[i-4] 连续数到 9。
+
+    ETF / 指数 / 个股通用（只吃收盘价序列），不依赖 K 线高低点。
+    """
+    n = len(closes)
+    buy_raw = [0] * n
+    sell_raw = [0] * n
+    for i in range(n):
+        if i < 4 or closes[i] is None or closes[i - 4] is None:
+            continue
+        c, c4 = closes[i], closes[i - 4]
+        if c < c4:
+            buy_raw[i] = buy_raw[i - 1] + 1
+        if c > c4:
+            sell_raw[i] = sell_raw[i - 1] + 1
+    return TDSequentialResult(
+        buy_counts=[min(x, 9) for x in buy_raw],
+        sell_counts=[min(x, 9) for x in sell_raw],
+        buy_nines=[i for i in range(n) if buy_raw[i] == 9],
+        sell_nines=[i for i in range(n) if sell_raw[i] == 9],
+        cur_buy=min(buy_raw[-1], 9) if n else 0,
+        cur_sell=min(sell_raw[-1], 9) if n else 0,
+    )
+
+
+def td_countdown(closes: list[float], highs: list[float], lows: list[float],
+                 setup9_idx: int, direction: str = "buy") -> dict:
+    """迪马克倒计时 13（简化版）：结构 9 完成后的二次确认计数。
+
+    买入结构 9 完成后，逐日数「close[i] <= low[i-2]」（下跌动能仍未完全衰竭）到 13 根，
+    作为底部反转的进一步确认；卖出结构 9 对称用「close[i] >= high[i-2]」。
+
+    非严格迪马克口径（未实现 recycle / 反向结构 9 取消等规则），仅供结构 9 之后参考，
+    不作为独立买卖信号。
+    """
+    count = 0
+    bars_after = 0
+    n = len(closes)
+    for i in range(setup9_idx + 1, n):
+        bars_after += 1
+        if i - 2 < 0 or closes[i] is None:
+            continue
+        c = closes[i]
+        if direction == "buy":
+            ref = lows[i - 2] if lows and lows[i - 2] is not None else None
+            if ref is not None and c <= ref:
+                count += 1
+        else:
+            ref = highs[i - 2] if highs and highs[i - 2] is not None else None
+            if ref is not None and c >= ref:
+                count += 1
+    return {"count": min(count, 13), "need": 13, "done": count >= 13, "bars_after": bars_after}

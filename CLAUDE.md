@@ -125,6 +125,12 @@ py .claude/skills/right-side/scan_right_side.py <板块/行业|白马蓝筹|CSV�
 # Strong-support + box-extreme-low scan (强支撑+箱体极低位选股：单维度技术筛选)
 py .claude/skills/support-box/scan_support_box.py <板块/行业> [输出数量]
 
+# TD Sequential single-symbol analysis (序列九转单标的：低9/高9 + 倒计时13 + 参考位，ETF/个股通用)
+py .claude/skills/td-sequential/analyze_td.py <代码> [名称] [天数]
+
+# TD Sequential batch scan (序列九转批量扫描：默认低9见底/--sell高9见顶，持仓/板块/白名单/代码列表)
+py .claude/skills/td-sequential/scan_td.py <板块/行业|持仓|白名单/CSV|代码列表> [输出数量] [--sell]
+
 # ETF multi-dimension screen (全市场ETF筛选：规模流动性/动量趋势/估值分位/资金流份额四维打分)
 py .claude/skills/etf-screen/screen_etf.py [类型|关键词] [输出数量]
 
@@ -181,6 +187,8 @@ py tools/local_query.py <代码> [名称] [日K天数]
 
 一键查全部：`py tools/local_query.py <代码> [名称] [日K天数]`。三张报表同步到最新报告期、估值逐日同步到当日，故「净利同比 / PB分位」这类对比先跑本地，别去 WebSearch。
 
+**美股/港股/海外行情（含盘前盘后价、隔夜走势）：本地 DuckDB 无此数据，直接走妙想 `query`（`py .claude/skills/financial-query/query_finance.py 英伟达 盘后 最新价 涨跌幅`）。美股代码带 `.O`/`.N` 后缀（NVDA.O/AMD.O/TSM.N），有「美股盘后价格/美股盘后涨跌幅」字段；美股指数如费半 `SOX.GI`。查美股/海外行情一律先妙想，勿 WebSearch。**
+
 ## Skills
 
 - **`fund-flow`** — 查询单标的当日主力资金流入（主力/超大单/大单/中单/小单净流入，妙想 Miaoxiang）。用户问「某股票/ETF 今日资金流入」时使用，也可 `/fund-flow <代码>` 调用。需 `.env` 配置 `MX_APIKEY`。详见 `.claude/skills/fund-flow/SKILL.md`。
@@ -205,6 +213,7 @@ py tools/local_query.py <代码> [名称] [日K天数]
 - **`left-side`** — 左侧选股扫描：输入板块/行业（创业板/科创板/沪深300/中证500/中证1000/半导体/芯片/化工...）或本地白名单/CSV（`白马蓝筹`→data/bluechip_whitelist.csv，或 .csv 路径），解析成分股池，逐股按「超跌→缩量→超卖→企稳→未破长期趋势」检测打分，输出左侧机会（底部左侧买入、赌反转/埋伏）候选，并对 top 候选做估值/基本面门槛（白名单输入直接复用单子自带 ROE/净利同比/PB分位 快照）。用户问「XX 板块/行业里有没有跌到位、可以埋伏/抄底/左侧买的票」「XX 有没有超跌机会」「白马蓝筹单子里哪些在左侧挖坑」时使用。成分池用 app.board_pool（指数成分 akshare + 东财 clist）；`全市场` 关键字则走本地 duckdb 单条 SQL 初筛全市场 5225 只（回撤≥12% + 距高点≥3日）再逐股细算。核心不依赖 `MX_APIKEY`。详见 `.claude/skills/left-side/SKILL.md`。
 - **`right-side`** — 右侧选股扫描：输入板块/行业或本地白名单/CSV（`白马蓝筹`→data/bluechip_whitelist.csv，或 .csv 路径），解析成分股池，逐股按「均线多头→放量突破→MACD动量→涨幅强度」检测打分，输出右侧机会（底部右侧买入、突破确认后顺势追）候选，并对 top 候选做妙想主力资金确认；`全市场` 关键字则走本地 duckdb SQL 初筛（站上MA20 + 走强确认）再逐股细算。用户问「XX 板块/行业里有没有已启动、可以顺势/追涨/右侧买的票」「XX 有没有突破/放量机会」「全市场有哪些右侧突破票」时使用。核心不依赖 `MX_APIKEY`。详见 `.claude/skills/right-side/SKILL.md`。
 - **`support-box`** — 强支撑+箱体极低位选股扫描：输入板块/行业，解析成分股池，逐股**只按「箱体极低位 + 到达强支撑」这一个维度**检测打分，输出已跌到近期箱体极低位、且紧贴下方强支撑位的候选。用户问「XX 板块里有没有跌到箱体底部、紧贴强支撑的票」「哪些票到了强支撑位 + 箱体下沿」时使用。纯技术维度筛选，不含基本面/缩量/超卖；需叠加左侧逻辑走 `left-side`。核心不依赖 `MX_APIKEY`。详见 `.claude/skills/support-box/SKILL.md`。
+- **`td-sequential`** — 序列九转（汤姆·迪马克 TD Sequential）：对单标的或批量标的按「收盘价 vs 4 根前收盘价」连续计数到 9，判断「序列低9（潜在见底/左侧埋伏）」或「序列高9（潜在见顶/减仓回避）」，附倒计时13（简化）+ 支撑/均线参考。ETF 与个股通用（个股走 market.duckdb、ETF 走 etf_kline.duckdb）。用户问「XX 是不是序列低9/低九」「XX 九转到几了」「XX 有没有见底/见顶信号」「哪些票到低9/高9了」「用九转/迪马克序列扫一下」时使用。`scan_td.py` 支持持仓/板块/白名单/代码列表，`--sell` 扫高9。纯价格型逆势衰竭指标，非独立买卖信号，须叠加支撑/缩量/企稳/趋势确认。详见 `.claude/skills/td-sequential/SKILL.md`。
 - **`etf-screen`** — 全市场 ETF 多维度筛选：按「规模+流动性（硬门槛）→ 动量+趋势 → 估值分位 → 资金流+份额」四维打分，输出候选排名，支持按类型（宽基/行业/主题/债券/跨境/商品/货币）或跟踪方向（半导体/医药/沪深300...）过滤。用户问「有哪些 ETF 值得买/关注」「帮我筛 ETF」「ETF 选哪只」「XX 方向哪个 ETF 好」「有没有低估/资金流入的 ETF」时使用。免费层（东财快照+新浪K线）不依赖 `MX_APIKEY`，估值分位/净申购额走妙想。详见 `.claude/skills/etf-screen/SKILL.md`。
 - **`market-watch`** — 大盘盯盘：拉 8 大核心指数实时行情 + 近 60 日位置 + 全市场广度（涨跌家数/成交额/涨跌停）+ 行业/概念板块领涨领跌 + 两融余额（替代已停披露的北向资金），判断当前大盘强弱与进攻/防守。用户问「今天大盘怎么样」「大盘强不强」「现在该进攻还是防守」「指数什么位置」「市场广度/情绪如何」时使用。全部不依赖 `MX_APIKEY`。详见 `.claude/skills/market-watch/SKILL.md`。
 - **`limit-analysis`** — 涨跌停深度分析：拉最近交易日涨停池/炸板池/跌停池，算涨停梯队（连板高度分层）、炸板率、封单额 TOP、题材归类、跌停池，判断短线情绪周期与主线题材。涨跌停用同花顺/东财精确口径（10%/20%/ST 5%），非 9.9% 近似。用户问「今天多少涨停/跌停」「涨停梯队/连板高度」「炸板率」「谁在涨停、什么题材」「短线情绪怎么样」「空间板是谁」时使用。同花顺主源 + akshare 兜底（无 key 需 `pip install akshare`）。详见 `.claude/skills/limit-analysis/SKILL.md`。
