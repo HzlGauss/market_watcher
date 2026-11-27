@@ -322,8 +322,8 @@ def _th_industry_momentum(industry_names: list[str]) -> dict[str, float | None]:
     catalog = hithink.industry_index_catalog()
     if not catalog:
         return {}
-    out: dict[str, float | None] = {}
-    mom_cache: dict[str, float | None] = {}  # 多个行业名可能映射到同一 thscode，去重
+    # 先解析全部行业名 → 唯一 thscode（去重），再批量拉 K（单批 10，替代逐行业 fetch_index_kline）
+    resolved: dict[str, str | None] = {}
     for name in industry_names:
         base = hithink._industry_base_name(name)
         ts = catalog.get(base) or catalog.get(name)
@@ -332,24 +332,30 @@ def _th_industry_momentum(industry_names: list[str]) -> dict[str, float | None]:
             if cands:
                 cands.sort(key=len)
                 ts = catalog[cands[0]]
-        if not ts:
-            out[name] = None
-            continue
-        if ts in mom_cache:
-            out[name] = mom_cache[ts]
-            continue
-        bars = hithink.fetch_index_kline(ts, days=MOM_WIN + 5)
+        resolved[name] = ts
+    uniq = sorted({ts for ts in resolved.values() if ts})
+    bars_map: dict[str, list] = {}
+    if uniq:
+        try:
+            from datetime import datetime, timedelta, timezone
+            _SH = timezone(timedelta(hours=8))
+            end = datetime.now(_SH)
+            start = end - timedelta(days=(MOM_WIN + 5) * 2 + 10)  # 与 fetch_index_kline 原窗口一致
+            bars_map = hithink.fetch_index_kline_batch(
+                uniq, int(start.timestamp() * 1000), int(end.timestamp() * 1000)) or {}
+        except Exception:
+            bars_map = {}
+    mom_cache: dict[str, float | None] = {}
+    for ts in uniq:
+        bars = bars_map.get(ts) or []
         closes = [float(b["close"]) for b in bars if b.get("close") not in (None, "")]
         if len(closes) < MOM_WIN + 1:
             mom_cache[ts] = None
-            out[name] = None
             continue
         last = closes[-1]
         base_price = closes[-MOM_WIN - 1]
-        val = round((last / base_price - 1) * 100, 2) if base_price else None
-        mom_cache[ts] = val
-        out[name] = val
-    return out
+        mom_cache[ts] = round((last / base_price - 1) * 100, 2) if base_price else None
+    return {name: mom_cache.get(ts) for name, ts in resolved.items()}
 
 
 def _collect() -> tuple[list[dict], str, dict[str, dict]]:

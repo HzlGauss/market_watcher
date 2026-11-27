@@ -407,9 +407,36 @@ def fetch_fund_kline_batch(codes: list[str], start_ms: int, end_ms: int) -> dict
     return out
 
 
+def fetch_index_kline_batch(thscodes: list[str], start_ms: int, end_ms: int) -> dict[str, list[dict]]:
+    """指数/板块批量历史日K（单批 ≤10），返回 {完整thscode(含 .SH/.SZ/.TI): [bar]（升序）}。
+
+    指数无复权语义、无 adjust 参数；thscode 需带交易所/板块后缀（000001.SH、886042.TI）。
+    """
+    out: dict[str, list[dict]] = {}
+    ts = [str(c).strip() for c in thscodes if str(c).strip()]
+    for i in range(0, len(ts), _BATCH_MAX):
+        chunk = ts[i:i + _BATCH_MAX]
+        data = _get("/api/a-share-index/prices/historical-batch", {
+            "thscodes": ",".join(chunk),
+            "interval": "1d",
+            "start": int(start_ms),
+            "end": int(end_ms),
+        })
+        if not data:
+            continue
+        for grp in data.get("item") or []:
+            k = str(grp.get("thscode", "")).strip()
+            if k:
+                out[k] = sorted([_bar(r) for r in (grp.get("item") or [])], key=lambda b: b["date"])
+    return out
+
+
 def _fetch_fin_batch(path: str, codes: list[str], period: str = "annual",
                      limit: int = 4) -> dict[str, list[dict]]:
-    """批量三表（单批 ≤10 只），返回 {6位代码: [报表行]（报告期倒序，最新在前）}。"""
+    """批量三表（单批 ≤10 只），返回 {6位代码: [报表行]（报告期倒序，最新在前）}。
+
+    行内补 report_date/period_end（YYYY-MM-DD），与单股版 fetch_*_statements 输出对齐。
+    """
     out: dict[str, list[dict]] = {}
     ts = [_ths6(c) for c in codes if _ths6(c)]
     for i in range(0, len(ts), _BATCH_MAX):
@@ -420,6 +447,9 @@ def _fetch_fin_batch(path: str, codes: list[str], period: str = "annual",
             "limit": int(limit),
         })
         for code6, rows in _batch_groups(data).items():
+            for it in rows:
+                it["report_date"] = _fmt_date(it.get("report_date_ms"))
+                it["period_end"] = _fmt_date(it.get("period_end_ms"))
             out[code6] = rows
     return out
 

@@ -354,6 +354,35 @@ def _sync_fin_one(con, hithink, ticker: str, period: str, keep: int) -> int:
     return total
 
 
+def _sync_fin_batch(con, hithink, tickers: list[str], period: str, keep: int) -> int:
+    """批量同步多只股票的三张报表（每批 10 只自动分片），返回成功落盘的股票数。
+
+    与 _sync_fin_one 逐只相比，全市场回填从 3×N 次请求降到约 3×N/10 次。
+    """
+    done: set = set()
+    for table, batch_fn in (("fin_income", hithink.fetch_income_statements_batch),
+                            ("fin_balance", hithink.fetch_balance_sheets_batch),
+                            ("fin_cashflow", hithink.fetch_cash_flow_statements_batch)):
+        try:
+            grouped = batch_fn(tickers, period=period, limit=keep) or {}
+        except Exception:
+            grouped = {}
+        for tk in tickers:
+            items = grouped.get(tk) or []
+            if not items:
+                continue
+            thscode_s = items[0].get("thscode") or _norm_thscode(tk)
+            con.execute(f"DELETE FROM {table} WHERE thscode = ?", [thscode_s])
+            rows = [[thscode_s, tk, it.get("fiscal_year"), it.get("fiscal_period"),
+                     it.get("period_end"), it.get("report_date")]
+                    + [_fin_num(it.get(n)) for n in _FIN_NUMS[table]]
+                    for it in items]
+            cols = [n for n, _ in _FIN_COMMON] + _FIN_NUMS[table]
+            con.executemany(f"INSERT INTO {table} VALUES ({','.join('?' for _ in cols)})", rows)
+            done.add(tk)
+    return len(done)
+
+
 def cmd_sync_financials(args) -> int:
     """三张报表落库：利润/资产负债/现金流量表（同花顺 Financial-API，季度/年度多期）。
 
@@ -398,13 +427,14 @@ def cmd_sync_financials(args) -> int:
         con.close()
         return 0
 
-    print(f"==> 三张报表落库：{len(tickers)} 只（period={args.period}，每只保留 {args.keep} 期）")
+    print(f"==> 三张报表落库：{len(tickers)} 只（period={args.period}，每只保留 {args.keep} 期，批量端点）")
     ok = 0
-    for i, tk in enumerate(tickers, 1):
-        n = _sync_fin_one(con, hithink, tk, args.period, args.keep)
-        ok += 1 if n > 0 else 0
-        if i % 50 == 0 or i == len(tickers):
-            print(f"    进度 {i}/{len(tickers)}，成功 {ok} 只", flush=True)
+    _CHUNK = 200  # 每批 200 只喂给批量端点（内部按 10 只分片），控制进度反馈粒度
+    for i in range(0, len(tickers), _CHUNK):
+        chunk = tickers[i:i + _CHUNK]
+        ok += _sync_fin_batch(con, hithink, chunk, args.period, args.keep)
+        done = min(i + _CHUNK, len(tickers))
+        print(f"    进度 {done}/{len(tickers)}，成功 {ok} 只", flush=True)
         if args.sleep:
             time.sleep(args.sleep)
     con.close()
