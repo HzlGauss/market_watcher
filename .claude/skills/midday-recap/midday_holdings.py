@@ -160,6 +160,18 @@ def _fetch_daily(code, market, days=60):
     return CR._fetch_klines(code, market, days)
 
 
+def _stag_badge(pos_sig) -> str:
+    """分时量价徽标：放量滞涨（派发）/ 放量止跌（承接），≥1 根即显式标注（≥2 根触发软提示）。"""
+    parts = []
+    stag = getattr(pos_sig, "vol_stagflation_count", 0) or 0
+    absn = getattr(pos_sig, "vol_absorption_count", 0) or 0
+    if stag:
+        parts.append(f"分时放量滞涨{stag}根")
+    if absn:
+        parts.append(f"分时放量止跌{absn}根")
+    return ("｜" + "；".join(parts)) if parts else ""
+
+
 # ---------------------------------------------------------------- 输出
 
 def _print_block(it, board, is_etf, q, klines, ts, box, stage, flow, pos_sig, t0):
@@ -237,15 +249,23 @@ def _print_block(it, board, is_etf, q, klines, ts, box, stage, flow, pos_sig, t0
         elif pos_sig.suggested_price > 0:
             sugg = f" 挂单 {pos_sig.suggested_price:.2f}"
         reg = f" [{pos_sig.regime}]" if getattr(pos_sig, "regime", "") else ""
-        print(f"  [下午] 加减仓: {pos_sig.action_label} 阶段[{pos_sig.stage}]{reg} 置信{pos_sig.confidence_label}({pos_sig.confidence}%){sugg}")
+        print(f"  [下午] 加减仓: {pos_sig.action_label} 阶段[{pos_sig.stage}]{reg} 置信{pos_sig.confidence_label}({pos_sig.confidence}%){sugg}{_stag_badge(pos_sig)}")
         if pos_sig.reasons:
             print(f"      └─ {'；'.join(pos_sig.reasons)}")
     else:
         print("  [下午] 加减仓: 无信号（主升浪/震荡市/数据不足，持股为主）")
     if t0 is not None:
         if t0.get("suitable"):
+            stag = t0.get("vol_stagflation_count", 0) or 0
+            absn = t0.get("vol_absorption_count", 0) or 0
+            tags = []
+            if stag:
+                tags.append(f"放量滞涨{stag}根")
+            if absn:
+                tags.append(f"放量止跌{absn}根")
+            tag_s = f"（{'；'.join(tags)}）" if tags else ""
             print(f"  [下午] 做T: ✅ 适合  买 {t0['buy_price']:.3f} / 卖 {t0['sell_price']:.3f}"
-                  f"（振幅{t0['amp']:.2f}% {t0.get('ma_align') or ''}）")
+                  f"（振幅{t0['amp']:.2f}% {t0.get('ma_align') or ''}）{tag_s}")
         else:
             print(f"  [下午] 做T: ❌ 不适合（{'；'.join(t0.get('reasons') or ['无'])}）")
     else:

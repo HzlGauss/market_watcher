@@ -86,6 +86,18 @@ def _fetch_daily(code: str, market: str, days: int = 60):
     return fetch_historical_kline(code, market, days=days, scale=240)
 
 
+def _stag_badge(s) -> str:
+    """分时量价徽标：放量滞涨（派发）/ 放量止跌（承接），≥1 根即显式标注（≥2 根触发软提示）。"""
+    parts = []
+    stag = getattr(s, "vol_stagflation_count", 0) or 0
+    absn = getattr(s, "vol_absorption_count", 0) or 0
+    if stag:
+        parts.append(f"分时放量滞涨{stag}根")
+    if absn:
+        parts.append(f"分时放量止跌{absn}根")
+    return (" ｜" + "；".join(parts)) if parts else ""
+
+
 def main():
     argv = sys.argv[1:]
     limit = None
@@ -152,7 +164,7 @@ def main():
                 sugg = ""
             reg = f" [{s.regime}]" if getattr(s, "regime", "") else ""
             print(f"  {s.action_label}  {s.name}({s.code})  现价 {s.price:.2f}  "
-                  f"阶段[{s.stage}]{reg} 置信{s.confidence_label}({s.confidence}%){sugg}")
+                  f"阶段[{s.stage}]{reg} 置信{s.confidence_label}({s.confidence}%){sugg}{_stag_badge(s)}")
             if s.reasons:
                 print(f"      └─ {'；'.join(s.reasons)}")
 
@@ -169,7 +181,7 @@ def main():
                 sugg = ""
             reg = f" [{s.regime}]" if getattr(s, "regime", "") else ""
             print(f"  {s.action_label}  {s.name}({s.code})  现价 {s.price:.2f}  "
-                  f"阶段[{s.stage}]{reg} 置信{s.confidence_label}({s.confidence}%){sugg}")
+                  f"阶段[{s.stage}]{reg} 置信{s.confidence_label}({s.confidence}%){sugg}{_stag_badge(s)}")
             if s.reasons:
                 print(f"      └─ {'；'.join(s.reasons)}")
 
@@ -177,6 +189,8 @@ def main():
     print("  说明:")
     print("    - 阶段映射：启动期/磨底期/下跌期=加仓（右侧/左侧埋伏/左侧接刀），赶顶期/派发期=减仓")
     print("    - 置信度 = detect_stage 阶段判定置信；挂单区间=加仓支撑上方低吸、减仓压力下方高抛")
+    print("    - 分时放量滞涨 = 单根 5 分钟 bar 放量却涨不动；≥2 根时加仓暂缓/减仓更坚决（见 reasons）")
+    print("    - 分时放量止跌 = 单根 5 分钟 bar 放量却跌不动；≥2 根时加仓可更积极/减仓暂缓（见 reasons）")
     print("    - 日K级慢变量，盘中/盘后均可运行；是否操作由 AI 依据 SKILL.md 框架生成")
     print("    - 已按板块广度 regime 门控：熊市只留左侧买/赶顶减，牛市只留右侧买/派发减/前低止损；")
     print("      反向信号（熊市追涨、牛市抄底、牛市赶顶减仓等）已抑制，不在上方列出")

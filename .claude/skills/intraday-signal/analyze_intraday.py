@@ -369,10 +369,12 @@ def _print_t0_measure(code: str, market: str, q: Quote):
 
 
 def _print_intraday_volume(code: str, market: str, min_klines=None):
-    """【6 盘中量能走势】分时量能三维度：量能趋势 / 量价配合 / 尾盘异动。
+    """【6 盘中量能走势】分时量能五维度：量能趋势 / 量价配合 / 尾盘异动 / 放量滞涨 / 放量止跌。
 
     数据源 = 5 分钟 K 线（复用做T测算同一份），核心回答「价涨量能有没有持续跟上」——
-    上涨缩量、下跌放量 = 追高无力，大概率回落；上涨放量、下跌缩量 = 健康。
+    上涨缩量、下跌放量 = 追高无力，大概率回落；上涨放量、下跌缩量 = 健康；
+    放量滞涨 = 单根 bar 放量却涨不动（冲高回落长上影，抛压主导），派发/上方抛压重；
+    放量止跌 = 单根 bar 放量却跌不动（下探回升长下影，承接主导），底部承接。
     """
     print()
     print("=" * 72)
@@ -391,6 +393,14 @@ def _print_intraday_volume(code: str, market: str, min_klines=None):
           + (f"（上涨/下跌量比 {info['up_vol_ratio']}）" if info["up_vol_ratio"] is not None else ""))
     print(f"  尾盘异动: {info['tail']}"
           + (f"（尾盘/全天量比 {info['tail_ratio']}）" if info["tail_ratio"] is not None else ""))
+    if info.get("stagflation_count"):
+        print(f"  放量滞涨: {info['stagflation']}（共 {info['stagflation_count']} 根）")
+    else:
+        print(f"  放量滞涨: {info['stagflation']}")
+    if info.get("absorption_count"):
+        print(f"  放量止跌: {info['absorption']}（共 {info['absorption_count']} 根）")
+    else:
+        print(f"  放量止跌: {info['absorption']}")
 
 
 # ---------------------------------------------------------------- 抄底信号

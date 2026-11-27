@@ -117,6 +117,8 @@ def main():
             "price": q.price, "amp": m["amp"], "ma_align": m["ma_align"],
             "suitable": m["suitable"], "reasons": m["reasons"],
             "buy": m["buy_price"], "sell": m["sell_price"],
+            "stag": m.get("vol_stagflation_count", 0) or 0,
+            "abs": m.get("vol_absorption_count", 0) or 0,
         })
 
     if not rows:
@@ -129,13 +131,15 @@ def main():
 
     print()
     print("  ── ✅ 适合做 T ──")
-    print(f"  {'名称':<12}{'现价':>9}{'振幅':>8}{'状态':<10}{'买单价':>9}{'卖单价':>9}")
-    print("  " + "-" * 64)
+    print(f"  {'名称':<12}{'现价':>9}{'振幅':>8}{'状态':<10}{'放量滞涨':>9}{'放量止跌':>9}{'买单价':>9}{'卖单价':>9}")
+    print("  " + "-" * 82)
     if ok:
         shown = ok if limit is None else ok[:limit]
         for r in shown:
+            stag = f"{r['stag']}根" if r["stag"] else "--"
+            absn = f"{r['abs']}根" if r["abs"] else "--"
             print(f"  {r['name']:<12}{r['price']:>9.2f}{_f(r['amp']):>8}"
-                  f"{r['ma_align']:<10}{_f(r['buy'], 3):>9}{_f(r['sell'], 3):>9}")
+                  f"{r['ma_align']:<10}{stag:>9}{absn:>9}{_f(r['buy'], 3):>9}{_f(r['sell'], 3):>9}")
     else:
         print("  （无）")
 
@@ -148,6 +152,8 @@ def main():
     print("  说明:")
     print("    - 做 T 需已有底仓：正 T（先买后卖）受 A 股 T+1 限制，反 T（先卖后买）需持仓")
     print("    - ✅ 门槛：5 分钟非单边（震荡）+ 日内振幅 ≥1.5%（个股）/0.8%（ETF）+ 支撑压力区间 ≥0.8%")
+    print("    - 放量滞涨 = 单根 5 分钟 bar 放量(≥1.5倍今日均量)却涨不动(冲高回落长上影)，≥2 根 = 上方抛压重、不适合做T")
+    print("    - 放量止跌 = 单根 5 分钟 bar 放量却跌不动(下探回升长下影)，底部承接、抛压被消化，做T低吸更安全")
     print("    - 挂单价为技术位参考，未含佣金/印花税校验；是否下单由 AI 依据 SKILL.md 框架生成")
     print("    - 仅交易时段有效；收盘后运行得到的是收盘快照，做 T 结论失效，仅供复盘")
     return 0

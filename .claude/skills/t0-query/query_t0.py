@@ -43,6 +43,18 @@ def _fmt(v, nd=3):
         return "--"
 
 
+def _vol_badge(s):
+    """分时量价背离徽标：放量滞涨N根 / 放量止跌N根，无则 —。"""
+    stag = s.get("vol_stagflation_count", 0) or 0
+    absn = s.get("vol_absorption_count", 0) or 0
+    parts = []
+    if stag:
+        parts.append(f"滞{stag}")
+    if absn:
+        parts.append(f"止{absn}")
+    return " ".join(parts) if parts else "—"
+
+
 def _show_one(snap, code):
     sig = snap.get("signals", {}).get(code)
     if not sig:
@@ -86,6 +98,15 @@ def _show_one(snap, code):
     reason = sig.get("reason", "")
     if reason:
         print(f"    触发条件: {reason}")
+    stag_n = sig.get("vol_stagflation_count", 0) or 0
+    abs_n = sig.get("vol_absorption_count", 0) or 0
+    if stag_n or abs_n:
+        parts = []
+        if stag_n:
+            parts.append(f"放量滞涨{stag_n}根")
+        if abs_n:
+            parts.append(f"放量止跌{abs_n}根")
+        print(f"    分时量价: {'；'.join(parts)}")
     print()
 
 
@@ -96,8 +117,8 @@ def _show_all(snap):
         return
     print(f"\n做T信号快照（更新于 {snap.get('updated_at', '')}，共 {len(signals)} 个）\n")
     print(f"  {'代码':<8}{'名称':<10}{'方向':<6}{'现价':>9}{'买挂单':>9}"
-          f"{'卖挂单':>9}{'支撑':>9}{'压力':>9}{'上/下轨':>16}{'布林':>6}{'RR':>6}{'龄(秒)':>7}")
-    print("  " + "─" * 106)
+          f"{'卖挂单':>9}{'支撑':>9}{'压力':>9}{'上/下轨':>16}{'布林':>6}{'RR':>6}{'量价背离':>9}{'龄(秒)':>7}")
+    print("  " + "─" * 115)
     for code, s in sorted(signals.items(), key=lambda kv: -kv[1].get("age_sec", 0)):
         t = _TYPE_LABEL.get(s.get("signal_type"), s.get("signal_type"))
         rr = s.get("risk_reward", 0)
@@ -108,7 +129,7 @@ def _show_all(snap):
         print(f"  {code:<8}{str(s.get('name', ''))[:8]:<10}{t:<6}"
               f"{_fmt(s.get('price')):>9}{_fmt(s.get('buy_price')):>9}"
               f"{_fmt(s.get('sell_price')):>9}{_fmt(s.get('support')):>9}"
-              f"{_fmt(s.get('resistance')):>9}{band:>16}{bb:>6}{rr_s:>6}{s.get('age_sec', 0):>7}")
+              f"{_fmt(s.get('resistance')):>9}{band:>16}{bb:>6}{rr_s:>6}{_vol_badge(s):>9}{s.get('age_sec', 0):>7}")
     print()
 
 

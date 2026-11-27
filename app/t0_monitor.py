@@ -42,7 +42,8 @@ class T0Signal:
                  bb_upper: float = 0.0, bb_middle: float = 0.0,
                  bb_lower: float = 0.0, bb_width: Optional[float] = None,
                  bb_signal: str = "", bb_squeeze: bool = False,
-                 bb_squeeze_note: str = ""):
+                 bb_squeeze_note: str = "",
+                 vol_stagflation_count: int = 0, vol_absorption_count: int = 0):
         self.code = code
         self.name = name
         self.signal_type = signal_type
@@ -61,6 +62,8 @@ class T0Signal:
         self.bb_signal = bb_signal      # 触及上轨/下轨/偏强/偏弱/中性
         self.bb_squeeze = bb_squeeze    # 是否挤压（相对历史分位）
         self.bb_squeeze_note = bb_squeeze_note
+        self.vol_stagflation_count = vol_stagflation_count    # 今日分时放量滞涨 bar 数
+        self.vol_absorption_count = vol_absorption_count      # 今日分时放量止跌 bar 数
         self.timestamp = time.time()
 
     @property
@@ -98,7 +101,8 @@ class PositionSignal:
                  confidence: int, reasons: list[str], price: float,
                  suggested_price: float = 0.0,
                  suggested_low: float = 0.0, suggested_high: float = 0.0,
-                 regime: str = ""):
+                 regime: str = "", vol_stagflation: str = "", vol_stagflation_count: int = 0,
+                 vol_absorption: str = "", vol_absorption_count: int = 0):
         self.code = code
         self.name = name
         self.action = action
@@ -110,6 +114,10 @@ class PositionSignal:
         self.suggested_low = suggested_low      # 挂单区间下沿（加仓=买入、减仓=卖出）
         self.suggested_high = suggested_high    # 挂单区间上沿
         self.regime = regime                    # 板块广度 regime（牛/熊/震荡），门控后附加
+        self.vol_stagflation = vol_stagflation          # 分时放量滞涨汇总标签
+        self.vol_stagflation_count = vol_stagflation_count  # 今日放量滞涨 bar 数
+        self.vol_absorption = vol_absorption            # 分时放量止跌汇总标签
+        self.vol_absorption_count = vol_absorption_count  # 今日放量止跌 bar 数
         self.timestamp = time.time()
 
     def is_valid(self, max_age: float = 900) -> bool:
@@ -209,6 +217,80 @@ def _mean_vol(bars: list[KlineData]) -> Optional[float]:
     return sum(vols) / len(vols) if vols else None
 
 
+def _detect_stagflation_bars(
+    today_bars: list[tuple[int, KlineData]],
+    avg_vol: Optional[float],
+    vol_ratio_min: float = 1.5,
+    upper_shadow_min: float = 0.4,
+    pct_threshold: float = 0.3,
+) -> list[tuple[str, str, float]]:
+    """扫描今日 5 分钟 bar，找出「放量却涨不动」的单根 bar（放量滞涨 = 顶部派发）。
+
+    命中条件（同时满足）：
+    1. 放量：bar 成交量 ≥ 今日均量 × vol_ratio_min（默认 1.5 倍）
+    2. 冲高回落：上影线占比 ≥ upper_shadow_min 且上影长于下影（抛压主导），
+       收盘涨幅 ≤ pct_threshold%（冲上去没守住，默认 0.3）
+
+    与放量止跌（下影主导）互补、不重叠。返回 [(时间'HH:MM', '冲高回落', 量比), ...]。
+    """
+    if not avg_vol or avg_vol <= 0:
+        return []
+    hits: list[tuple[str, str, float]] = []
+    for m, b in today_bars:
+        if None in (b.open, b.close, b.high, b.low):
+            continue
+        if not b.volume or b.volume <= 0 or b.high <= b.low:
+            continue
+        vr = b.volume / avg_vol
+        if vr < vol_ratio_min:
+            continue
+        o, c, h, l = b.open, b.close, b.high, b.low
+        pct = (c - o) / o * 100.0
+        upper = (h - max(o, c)) / (h - l)
+        lower = (min(o, c) - l) / (h - l)
+        if upper >= upper_shadow_min and upper > lower and pct <= pct_threshold:
+            hhmm = f"{m // 60:02d}:{m % 60:02d}"
+            hits.append((hhmm, "冲高回落", round(vr, 2)))
+    return hits
+
+
+def _detect_support_bars(
+    today_bars: list[tuple[int, KlineData]],
+    avg_vol: Optional[float],
+    vol_ratio_min: float = 1.5,
+    lower_shadow_min: float = 0.4,
+    pct_threshold: float = 0.3,
+) -> list[tuple[str, str, float]]:
+    """扫描今日 5 分钟 bar，找出「放量却跌不动」的单根 bar（放量止跌 = 底部承接）。
+
+    与放量滞涨（顶部派发）镜像。命中条件（同时满足）：
+    1. 放量：bar 成交量 ≥ 今日均量 × vol_ratio_min（默认 1.5 倍）
+    2. 下探回升：下影线占比 ≥ lower_shadow_min 且下影长于上影（承接主导），
+       收盘跌幅 ≤ pct_threshold%（砸下去没跌成，默认 0.3）
+
+    返回 [(时间'HH:MM', '下探回升', 量比), ...]，按时间升序；量用比值，不受单位影响。
+    """
+    if not avg_vol or avg_vol <= 0:
+        return []
+    hits: list[tuple[str, str, float]] = []
+    for m, b in today_bars:
+        if None in (b.open, b.close, b.high, b.low):
+            continue
+        if not b.volume or b.volume <= 0 or b.high <= b.low:
+            continue
+        vr = b.volume / avg_vol
+        if vr < vol_ratio_min:
+            continue
+        o, c, h, l = b.open, b.close, b.high, b.low
+        pct = (c - o) / o * 100.0
+        lower = (min(o, c) - l) / (h - l)
+        upper = (h - max(o, c)) / (h - l)
+        if lower >= lower_shadow_min and lower > upper and pct >= -pct_threshold:
+            hhmm = f"{m // 60:02d}:{m % 60:02d}"
+            hits.append((hhmm, "下探回升", round(vr, 2)))
+    return hits
+
+
 def analyze_intraday_volume(min_klines: Optional[List[KlineData]]) -> dict:
     """盘中分时量能走势分析（5 分钟 K 线）。
 
@@ -219,6 +301,10 @@ def analyze_intraday_volume(min_klines: Optional[List[KlineData]]) -> dict:
     - 量价配合 vol_price：上涨 bar 均量 vs 下跌 bar 均量（上涨放量下跌缩量=健康 /
       上涨缩量下跌放量=出货/抛压，即「价涨量能跟不上」）
     - 尾盘异动 tail：最后 30 分钟量能 vs 全天均量（放量拉升 / 放量跳水 / 缩量 / 未到尾盘）
+    - 放量滞涨 stagflation：单根 bar 放量却涨不动（冲高回落长上影，抛压主导），
+      派发或上方抛压重（区别于「上涨缩量」看涨段量缩，这里看单根 bar 的量价背离）
+    - 放量止跌 absorption：单根 bar 放量却跌不动（下探回升长下影，承接主导），
+      底部承接 / 抛压被消化，与放量滞涨镜像
 
     返回 dict；bar 不足时 ok=False 并给 note。量能用比值，不受 volume 单位影响。
     """
@@ -246,7 +332,9 @@ def analyze_intraday_volume(min_klines: Optional[List[KlineData]]) -> dict:
     out: dict = {"ok": True, "n_bars": len(today_bars),
                  "trend": "数据不足", "trend_ratio": None,
                  "vol_price": "数据不足", "up_vol_ratio": None,
-                 "tail": "数据不足", "tail_ratio": None}
+                 "tail": "数据不足", "tail_ratio": None,
+                 "stagflation": "数据不足", "stagflation_count": 0,
+                 "absorption": "数据不足", "absorption_count": 0}
 
     # ---- 量能趋势：早盘 vs 午盘 ----
     am_vol, pm_vol = _mean_vol(am), _mean_vol(pm)
@@ -308,6 +396,25 @@ def analyze_intraday_volume(min_klines: Optional[List[KlineData]]) -> dict:
     elif len(tail) < 2:
         out["tail"] = "未到尾盘"
 
+    # ---- 放量滞涨：单根 bar 放量却涨不动（冲高回落长上影 / 十字星平盘）----
+    avg_vol = _mean_vol([b for _, b in today_bars])
+    stag_bars = _detect_stagflation_bars(today_bars, avg_vol)
+    out["stagflation_count"] = len(stag_bars)
+    if stag_bars:
+        last_t, last_label, last_vr = stag_bars[-1]
+        out["stagflation"] = f"{last_label} {last_t}（量比{last_vr}）"
+    else:
+        out["stagflation"] = "无明显放量滞涨"
+
+    # ---- 放量止跌：单根 bar 放量却跌不动（下探回升长下影 / 十字星平盘），底部承接 ----
+    supp_bars = _detect_support_bars(today_bars, avg_vol)
+    out["absorption_count"] = len(supp_bars)
+    if supp_bars:
+        last_t, last_label, last_vr = supp_bars[-1]
+        out["absorption"] = f"{last_label} {last_t}（量比{last_vr}）"
+    else:
+        out["absorption"] = "无明显放量止跌"
+
     return out
 
 
@@ -357,10 +464,12 @@ def evaluate_t0_measure(quote: Quote, min_klines: List[KlineData]) -> dict:
         if width_pct < 0.8:
             reasons.append(f"支撑压力区间过窄({width_pct:.2f}% < 0.8%)，无利润空间")
 
-    # ---- 分时量能维度（硬门槛：量价背离 → 不适合做T）----
+    # ---- 分时量能维度（硬门槛：量价背离 / 放量滞涨 → 不适合做T）----
     vol_info = analyze_intraday_volume(min_klines)
     if vol_info["ok"] and vol_info["vol_price"] == "上涨缩量、下跌放量（出货/抛压，追高无力）":
         reasons.append("量价背离：上涨缩量/下跌放量，追高易被套")
+    if vol_info["ok"] and (vol_info.get("stagflation_count") or 0) >= 2:
+        reasons.append(f"放量滞涨 {vol_info['stagflation_count']} 根：放量却涨不动，上方抛压重，做T易被套")
 
     suggested = (_compute_suggested_prices(sr, price, quote) if price > 0
                  else {"buy_price": 0.0, "sell_price": 0.0})
@@ -380,6 +489,10 @@ def evaluate_t0_measure(quote: Quote, min_klines: List[KlineData]) -> dict:
         "vol_trend": vol_info.get("trend", "数据不足"),
         "vol_price": vol_info.get("vol_price", "数据不足"),
         "vol_tail": vol_info.get("tail", "数据不足"),
+        "vol_stagflation": vol_info.get("stagflation", "数据不足"),
+        "vol_stagflation_count": vol_info.get("stagflation_count", 0) or 0,
+        "vol_absorption": vol_info.get("absorption", "数据不足"),
+        "vol_absorption_count": vol_info.get("absorption_count", 0) or 0,
     }
 
 
@@ -476,16 +589,34 @@ def evaluate_position_signal(item: WatchItem, quote: Quote,
             reasons.insert(0, "左侧接刀：仍在下跌，仅轻仓试探、破位止损")
 
     # 分时量价软提示（仅作时机参考，不改阶段判定）
+    vol_stagflation = "数据不足"
+    vol_stagflation_count = 0
+    vol_absorption = "数据不足"
+    vol_absorption_count = 0
     if min_klines:
         try:
             vol_info = analyze_intraday_volume(min_klines)
         except Exception:
             vol_info = {"ok": False, "vol_price": ""}
+        vol_stagflation = vol_info.get("stagflation", "数据不足")
+        vol_stagflation_count = vol_info.get("stagflation_count", 0) or 0
+        vol_absorption = vol_info.get("absorption", "数据不足")
+        vol_absorption_count = vol_info.get("absorption_count", 0) or 0
         if vol_info.get("ok") and vol_info.get("vol_price", "").startswith("上涨缩量、下跌放量"):
             if action == PositionSignal.ACTION_ADD:
                 reasons.append("分时量价背离：价涨缩量/下跌放量，诱多嫌疑，暂缓加仓等放量确认")
             else:
                 reasons.append("分时量价背离：价涨缩量/下跌放量，派发确认，减仓更坚决")
+        if vol_info.get("ok") and vol_stagflation_count >= 2:
+            if action == PositionSignal.ACTION_ADD:
+                reasons.append("分时放量滞涨：放量却涨不动，上方抛压重，暂缓加仓等消化")
+            else:
+                reasons.append("分时放量滞涨：放量却涨不动，派发确认，减仓更坚决")
+        if vol_info.get("ok") and vol_absorption_count >= 2:
+            if action == PositionSignal.ACTION_ADD:
+                reasons.append("分时放量止跌：放量却跌不动，下方承接，加仓可更积极")
+            else:
+                reasons.append("分时放量止跌：下方承接、抛压被消化，暂缓减仓观察")
 
     # 建议挂单区间：加仓=支撑上方低吸、减仓=压力下方高抛（复用日K支撑压力位）
     suggested = suggested_position_price(daily_klines, price, action)
@@ -497,6 +628,8 @@ def evaluate_position_signal(item: WatchItem, quote: Quote,
         reasons=reasons, price=price, suggested_price=suggested,
         suggested_low=suggested_low, suggested_high=suggested_high,
         regime=gate["regime"],
+        vol_stagflation=vol_stagflation, vol_stagflation_count=vol_stagflation_count,
+        vol_absorption=vol_absorption, vol_absorption_count=vol_absorption_count,
     )
 
 
@@ -723,6 +856,8 @@ class T0MonitorThread(threading.Thread):
                     "bb_signal": sig.bb_signal,
                     "bb_squeeze": sig.bb_squeeze,
                     "bb_squeeze_note": sig.bb_squeeze_note,
+                    "vol_stagflation_count": sig.vol_stagflation_count,
+                    "vol_absorption_count": sig.vol_absorption_count,
                     "time": datetime.fromtimestamp(sig.timestamp).strftime("%H:%M:%S"),
                     "age_sec": int(time.time() - sig.timestamp),
                 }
@@ -808,6 +943,18 @@ class T0MonitorThread(threading.Thread):
         sell_reasons = self._check_sell_conditions(quote, tech, sr, price, sell_risk_reward, intrabar,
                                                    bb_squeeze=bb_squeeze, bb_squeeze_note=bb_squeeze_note)
 
+        # 分时放量滞涨/止跌（单根 bar 量价背离）：放量滞涨=上方抛压重→卖出理由，
+        # 放量止跌=下方承接→买入理由。追加进条件，参与买卖方向比较。
+        vol_info = analyze_intraday_volume(t0_klines)
+        vol_stag_n = vol_absorption_n = 0
+        if vol_info.get("ok"):
+            vol_stag_n = vol_info.get("stagflation_count") or 0
+            vol_absorption_n = vol_info.get("absorption_count") or 0
+            if vol_stag_n >= 2:
+                sell_reasons.append(f"分时放量滞涨{vol_stag_n}根(上方抛压重)")
+            if vol_absorption_n >= 2:
+                buy_reasons.append(f"分时放量止跌{vol_absorption_n}根(下方承接)")
+
         # 判断信号：选条件数更多的一方，附带概率和空间评估
         buy_count = len(buy_reasons)
         sell_count = len(sell_reasons)
@@ -883,6 +1030,7 @@ class T0MonitorThread(threading.Thread):
                 bb_lower=tech.bb_lower or 0.0, bb_width=tech.bb_width,
                 bb_signal=tech.bb_signal or "", bb_squeeze=bb_squeeze,
                 bb_squeeze_note=bb_squeeze_note,
+                vol_stagflation_count=vol_stag_n, vol_absorption_count=vol_absorption_n,
             )
 
         if buy_count > sell_count and buy_reasons:
@@ -973,7 +1121,9 @@ class T0MonitorThread(threading.Thread):
     def _evaluate_position_signal(self, item: WatchItem, quote: Quote) -> Optional[PositionSignal]:
         """评估单个持仓的加减仓信号（基于日K周期阶段 detect_stage）"""
         klines = self._get_daily_klines(item)
-        return evaluate_position_signal(item, quote, klines)
+        # 5 分钟 K 线 → 分时量价软提示（放量滞涨/止跌）；复用做T缓存的 K 线，不额外拉取
+        min_klines = self._get_t0_klines(item)
+        return evaluate_position_signal(item, quote, klines, min_klines)
 
     def _scan_position_signals(self) -> list[PositionSignal]:
         """扫描持仓的加减仓信号（只对持仓，节流扫描）"""

@@ -12,6 +12,7 @@
 import csv
 import re
 import sys
+import time
 from datetime import date
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from app.miaoxiang import MXClient
 from app.models import Quote
 from app.helpers import _detect_market
 from app import technical as T
+from app.t0_monitor import analyze_intraday_volume
 
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
@@ -377,7 +379,7 @@ def _classify_etf_intent(flow):
 
 # ---------------------------------------------------------------- 输出
 
-def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage, flow, intent):
+def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage, flow, intent, vol_info=None):
     """打印单标复盘块（紧凑）。"""
     print("─" * 60)
     hold = f"持仓 {it['amount']}@{it['cost']}" if it["amount"] else "空仓观察"
@@ -446,6 +448,22 @@ def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage
                 line += " ⚠️价涨主力出货"
         print(line)
         print(f"  方向:{intent}")
+    # 分时量价（5 分钟 K 线）：放量滞涨 / 放量止跌 / 量价配合，判当日派发与承接
+    if vol_info and vol_info.get("ok"):
+        vp = vol_info.get("vol_price") or ""
+        stag_n = vol_info.get("stagflation_count") or 0
+        stag = vol_info.get("stagflation") or ""
+        abs_n = vol_info.get("absorption_count") or 0
+        absn = vol_info.get("absorption") or ""
+        seg = []
+        if vp and vp != "数据不足":
+            seg.append(vp)
+        if stag_n:
+            seg.append(f"放量滞涨{stag_n}根（{stag}）")
+        if abs_n:
+            seg.append(f"放量止跌{abs_n}根（{absn}）")
+        if seg:
+            print(f"  分时: {'；'.join(seg)}")
     print()
 
 
@@ -540,7 +558,16 @@ def main():
             intent_label, intent_reason = _classify_intent(stage, box, flow, chg)
         intent = f"{intent_label}（{intent_reason}）" if intent_reason else intent_label
 
-        _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage, flow, intent)
+        # 分时量价（5 分钟 K 线 → 放量滞涨/量价配合），收盘复盘判当日派发/上方抛压
+        vol_info = {"ok": False, "note": "无数据"}
+        try:
+            time.sleep(0.3)  # 降低请求频率，避免新浪 456 限频
+            min_klines = T.fetch_historical_kline(code, market, days=2, scale=5)
+            vol_info = analyze_intraday_volume(min_klines)
+        except Exception:
+            vol_info = {"ok": False, "note": "无数据"}
+
+        _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage, flow, intent, vol_info)
 
         stage_txt = stage.stage if (stage and stage.stage != "数据不足") else "—"
         summary.append((code, name, "ETF" if is_etf else board, chg, flow.get("today_main"), stage_txt, intent_label))
