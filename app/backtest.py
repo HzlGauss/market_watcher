@@ -119,16 +119,43 @@ def load_universe_klines(days: int = 250) -> tuple[dict, dict]:
     kcache = _load_local_klines(codes, days)
     missing = [c for c in codes if c not in kcache or not kcache[c]]
     if missing:
-        print(f"  本地缺 {len(missing)} 只，回退新浪远端...", file=sys.stderr)
-        for i, code in enumerate(missing):
-            try:
-                k = fetch_historical_kline(code, _detect_market(code), days=days, scale=240)
-                if k and len(k) >= 60:
-                    kcache[code] = k
-            except Exception:
-                pass
-            if (i + 1) % 200 == 0:
-                print(f"    已拉 {i + 1}/{len(missing)} ...", file=sys.stderr)
+        print(f"  本地缺 {len(missing)} 只，先批量同花顺兜底...", file=sys.stderr)
+        from datetime import datetime, timezone
+        from datetime import timedelta as _td
+
+        from app import hithink
+        from app.models import KlineData
+
+        _SH = timezone(_td(hours=8))
+        end = datetime.now(_SH)
+        start = max(end - _td(days=int(days) * 2 + 5), end - _td(days=1825))
+        try:
+            batch = hithink.fetch_daily_kline_batch(
+                missing, int(start.timestamp() * 1000), int(end.timestamp() * 1000))
+        except Exception:
+            batch = {}
+        still_missing = []
+        for code in missing:
+            bars = batch.get(code) or []
+            if bars:
+                kcache[code] = [
+                    KlineData(date=b["date"], open=b["open"], high=b["high"],
+                              low=b["low"], close=b["close"], volume=b["volume"])
+                    for b in bars if b.get("date")
+                ]
+            else:
+                still_missing.append(code)
+        if still_missing:
+            print(f"  批量后仍缺 {len(still_missing)} 只，回退新浪...", file=sys.stderr)
+            for i, code in enumerate(still_missing):
+                try:
+                    k = fetch_historical_kline(code, _detect_market(code), days=days, scale=240)
+                    if k and len(k) >= 60:
+                        kcache[code] = k
+                except Exception:
+                    pass
+                if (i + 1) % 200 == 0:
+                    print(f"    已拉 {i + 1}/{len(still_missing)} ...", file=sys.stderr)
     return stocks, kcache
 
 

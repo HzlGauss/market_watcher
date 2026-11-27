@@ -267,6 +267,14 @@ def is_trading_time(current: datetime, sessions: dict) -> tuple[bool, str]:
     if weekday >= 5:
         return False, "Weekend"
 
+    # 检查是否 A 股交易日（法定节假日/调休休市）。日历不可用时按「非周末即交易日」兜底。
+    try:
+        from app import hithink
+        if not hithink.is_trading_day(current):
+            return False, "Holiday"
+    except Exception:
+        pass
+
     # 检查是否在交易时段内
     morning = sessions.get("上午", ["09:30", "11:30"])
     afternoon = sessions.get("下午", ["13:00", "15:00"])

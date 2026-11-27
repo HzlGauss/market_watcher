@@ -122,9 +122,36 @@ def _require_duckdb() -> bool:
         return False
 
 
+def _trade_days_list() -> list[str]:
+    """近一年交易日列表（YYYYMMDD 升序），日历不可用返回 []。"""
+    from app import hithink
+    try:
+        s = hithink.trading_days_set()
+        return sorted(s) if s else []
+    except Exception:
+        return []
+
+
+def _window_ms(days: int) -> tuple[int, int]:
+    """近 days 交易日窗口 [start_ms, end_ms]。优先用交易日历精算起点，日历不可用/天数超一年则自然日估算。"""
+    from datetime import datetime, timedelta, timezone
+
+    SH = timezone(timedelta(hours=8))
+    end = datetime.now(SH)
+    tdays = _trade_days_list()
+    if tdays and len(tdays) >= days:
+        start = datetime.strptime(tdays[-days], "%Y%m%d").replace(tzinfo=SH)
+    else:
+        start = end - timedelta(days=int(days) * 2 + 5)
+    # 场内基金历史端点窗口上限 5 年，超出报 1003
+    start = max(start, end - timedelta(days=1825))
+    return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
 def _sync(days: int) -> int:
-    """对 holdings 里的 ETF 逐只拉近 days 日并 upsert，返回成功落盘的 ETF 数。"""
-    from app import etf_kline_local
+    """对 holdings 里的 ETF 批量拉近 days 日并 upsert（fund/market/historical-batch，单批 10 只），返回成功落盘 ETF 数。"""
+    from app import etf_kline_local, hithink
+    from app.models import KlineData
 
     if not _require_duckdb():
         print("❌ 当前 Python 环境缺少 duckdb，落盘会静默失败（etf_kline_local 吞掉 ImportError）。")
@@ -136,10 +163,31 @@ def _sync(days: int) -> int:
     if not etfs:
         print("❌ holdings.csv 里没有 ETF（号段 51/56/58/15/16/18）")
         return 0
-    print(f"==> 同步 {len(etfs)} 只持仓 ETF 日K（近 {days} 交易日）...")
+
+    start_ms, end_ms = _window_ms(days)
+    codes = [c for c, _, _ in etfs]
+    print(f"==> 同步 {len(codes)} 只持仓 ETF 日K（近 {days} 交易日，批量端点）...")
+    bars_by_code: dict[str, list] = {}
+    try:
+        bars_by_code = hithink.fetch_fund_kline_batch(codes, start_ms, end_ms) or {}
+    except Exception as e:
+        print(f"  ⚠️ 批量拉取失败（{e}），回退逐只拉取...")
+
     ok = 0
     for code, market, name in etfs:
-        kl = _pull(code, market, days)
+        bars = bars_by_code.get(code) or []
+        if not bars:
+            # 批量缺该标的（端点无记录/被省略）→ 单只兜底
+            bars = _pull(code, market, days)
+        if not bars:
+            print(f"  ✗ {code} {name}: 无数据（跳过）")
+            continue
+        kl = [
+            KlineData(date=b.get("date", ""), open=b.get("open"), high=b.get("high"),
+                      low=b.get("low"), close=b.get("close"), volume=b.get("volume"))
+            for b in bars
+            if b.get("date")
+        ]
         if not kl:
             print(f"  ✗ {code} {name}: 无数据（跳过）")
             continue

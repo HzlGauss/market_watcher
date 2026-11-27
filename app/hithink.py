@@ -333,6 +333,113 @@ def fetch_daily_kline(code: str, market: str = "", days: int = 60, adjust: str =
 
 
 # ============================================================
+# 批量历史 K 线 / 批量三表（原生批量端点，单批 ≤10 只）
+# ============================================================
+
+_BATCH_MAX = 10
+
+
+def _ths6(c: str) -> str:
+    """6 位代码（或已带后缀）→ 带交易所后缀 thscode；去掉可能的前导/重复后缀。"""
+    return thscode(str(c).strip().split(".", 1)[0])
+
+
+def _bar(it: dict) -> dict:
+    """单根 K 线原始记录 → {date, open, high, low, close, volume}（date=YYYY-MM-DD）。"""
+    return {
+        "date": _fmt_date(it.get("date_ms")),
+        "open": it.get("open_price"),
+        "high": it.get("high_price"),
+        "low": it.get("low_price"),
+        "close": it.get("close_price"),
+        "volume": it.get("volume"),
+    }
+
+
+def _batch_groups(data) -> dict[str, list[dict]]:
+    """批量端点 data.item[] → {6位代码: [记录]}（保留原顺序，空组为 []）。"""
+    out: dict[str, list[dict]] = {}
+    if not data:
+        return out
+    for grp in data.get("item") or []:
+        code6 = str(grp.get("thscode", "")).split(".", 1)[0]
+        if code6:
+            out[code6] = list(grp.get("item") or [])
+    return out
+
+
+def fetch_daily_kline_batch(codes: list[str], start_ms: int, end_ms: int,
+                            adjust: str = "forward", interval: str = "1d") -> dict[str, list[dict]]:
+    """批量日K（A 股，非 ETF），单批 ≤10 只自动分片，返回 {6位代码: [bar]（升序）}。
+
+    ETF 号段不在此端点（混传整批 1002 失败），ETF 用 fetch_fund_kline_batch。
+    """
+    out: dict[str, list[dict]] = {}
+    ts = [_ths6(c) for c in codes if _ths6(c)]
+    for i in range(0, len(ts), _BATCH_MAX):
+        chunk = ts[i:i + _BATCH_MAX]
+        data = _get("/api/a-share/prices/historical-batch", {
+            "thscodes": ",".join(chunk),
+            "interval": interval,
+            "start": int(start_ms),
+            "end": int(end_ms),
+            "adjust": adjust,
+        })
+        for code6, rows in _batch_groups(data).items():
+            out[code6] = sorted([_bar(r) for r in rows], key=lambda b: b["date"])
+    return out
+
+
+def fetch_fund_kline_batch(codes: list[str], start_ms: int, end_ms: int) -> dict[str, list[dict]]:
+    """场内基金（ETF/LOF）批量历史日线（固定前复权），单批 ≤10 只，返回 {6位代码: [bar]（升序）}。"""
+    out: dict[str, list[dict]] = {}
+    ts = [_ths6(c) for c in codes if _ths6(c)]
+    for i in range(0, len(ts), _BATCH_MAX):
+        chunk = ts[i:i + _BATCH_MAX]
+        data = _get("/api/fund/market/historical-batch", {
+            "thscodes": ",".join(chunk),
+            "interval": "1d",
+            "start": int(start_ms),
+            "end": int(end_ms),
+        })
+        for code6, rows in _batch_groups(data).items():
+            out[code6] = sorted([_bar(r) for r in rows], key=lambda b: b["date"])
+    return out
+
+
+def _fetch_fin_batch(path: str, codes: list[str], period: str = "annual",
+                     limit: int = 4) -> dict[str, list[dict]]:
+    """批量三表（单批 ≤10 只），返回 {6位代码: [报表行]（报告期倒序，最新在前）}。"""
+    out: dict[str, list[dict]] = {}
+    ts = [_ths6(c) for c in codes if _ths6(c)]
+    for i in range(0, len(ts), _BATCH_MAX):
+        chunk = ts[i:i + _BATCH_MAX]
+        data = _get(path, {
+            "thscodes": ",".join(chunk),
+            "period": period,
+            "limit": int(limit),
+        })
+        for code6, rows in _batch_groups(data).items():
+            out[code6] = rows
+    return out
+
+
+def fetch_income_statements_batch(codes: list[str], period: str = "annual", limit: int = 4) -> dict[str, list[dict]]:
+    """批量利润表（单批 ≤10 只），返回 {6位代码: [利润表行]（报告期倒序）}。"""
+    return _fetch_fin_batch("/api/a-share/financials/income-statements-batch", codes, period, limit)
+
+
+def fetch_balance_sheets_batch(codes: list[str], period: str = "annual", limit: int = 4) -> dict[str, list[dict]]:
+    """批量资产负债表（单批 ≤10 只），返回 {6位代码: [资产负债表行]（报告期倒序）}。"""
+    return _fetch_fin_batch("/api/a-share/financials/balance-sheets-batch", codes, period, limit)
+
+
+def fetch_cash_flow_statements_batch(codes: list[str], period: str = "annual", limit: int = 4) -> dict[str, list[dict]]:
+    """批量现金流量表（单批 ≤10 只），返回 {6位代码: [现金流量表行]（报告期倒序）}。"""
+    return _fetch_fin_batch("/api/a-share/financials/cash-flow-statements-batch", codes, period, limit)
+
+
+# ============================================================
 # 涨跌停 / 炸板池
 # ============================================================
 
@@ -387,6 +494,37 @@ def fetch_trade_days() -> list[str]:
         return []
     days = [str(it.get("date", "")) for it in (data.get("item") or [])]
     return [d for d in days if d]
+
+
+# 交易日集合缓存（TTL 24h）：is_trading_time 每轮扫描都调用，不能次次打远端。
+_TRADE_DAYS_CACHE: dict = {"set": None, "ts": 0.0}
+_TRADE_DAYS_TTL = 24 * 3600
+
+
+def trading_days_set() -> Optional[set]:
+    """近一年交易日集合（YYYYMMDD），带 24h TTL；API 失败保留上次缓存（可能为 None）。"""
+    now = time.time()
+    if _TRADE_DAYS_CACHE["set"] is not None and now - _TRADE_DAYS_CACHE["ts"] < _TRADE_DAYS_TTL:
+        return _TRADE_DAYS_CACHE["set"]
+    days = fetch_trade_days()
+    if not days:
+        return _TRADE_DAYS_CACHE["set"]
+    _TRADE_DAYS_CACHE["set"] = set(days)
+    _TRADE_DAYS_CACHE["ts"] = now
+    return _TRADE_DAYS_CACHE["set"]
+
+
+def is_trading_day(d) -> bool:
+    """是否 A 股交易日（datetime/date）。周末→False；节假日/调休→查日历；日历不可用→按「非周末即交易日」兜底。
+
+    交易日历固定窗口为 [今日-1年, 今日]，故「今日」恒在窗口内、判定可靠。
+    """
+    if d.weekday() >= 5:
+        return False
+    s = trading_days_set()
+    if s is None:
+        return True  # 日历不可用（无 key / 接口失败），回退到「非周末即交易日」
+    return d.strftime("%Y%m%d") in s
 
 
 # ============================================================
@@ -720,6 +858,45 @@ def fetch_fund_returns(code: str, market: str = "") -> list[dict]:
 def fetch_fund_drawdowns(code: str, market: str = "") -> list[dict]:
     """基金固定区间最大回撤。"""
     data = _get("/api/fund/performance/drawdowns", {"thscode": _fund_thscode(code, market)})
+    return list(data.get("item") or []) if data else []
+
+
+# ============================================================
+# 基金批量（净值快照 / 区间收益 / 最大回撤，单批 ≤20 只）
+# ============================================================
+
+_FUND_BATCH_MAX = 20
+
+
+def _fund_ths_batch(codes: list[str]) -> str:
+    """6 位基金代码列表 → 逗号分隔完整代码（.SH/.SZ/.OF）。"""
+    return ",".join(_fund_thscode(str(c).strip()) for c in codes if str(c).strip())
+
+
+def fetch_fund_nav_snapshot(codes: list[str]) -> list[dict]:
+    """批量基金最新净值快照（1–20 只），返回 item 列表（含 thscode/单位净值/复权净值）。"""
+    ths = _fund_ths_batch(codes)
+    if not ths:
+        return []
+    data = _get("/api/fund/performance/nav-snapshot", {"thscodes": ths})
+    return list(data.get("item") or []) if data else []
+
+
+def fetch_fund_returns_batch(codes: list[str]) -> list[dict]:
+    """批量基金区间收益（1–20 只），返回 item 列表（含 thscode + 区间收益/同类平均/名次）。"""
+    ths = _fund_ths_batch(codes)
+    if not ths:
+        return []
+    data = _get("/api/fund/performance/returns", {"thscodes": ths})
+    return list(data.get("item") or []) if data else []
+
+
+def fetch_fund_drawdowns_batch(codes: list[str]) -> list[dict]:
+    """批量基金最大回撤（1–20 只），返回 item 列表。"""
+    ths = _fund_ths_batch(codes)
+    if not ths:
+        return []
+    data = _get("/api/fund/performance/drawdowns", {"thscodes": ths})
     return list(data.get("item") or []) if data else []
 
 
