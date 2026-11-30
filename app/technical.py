@@ -6,11 +6,15 @@
 """
 
 from __future__ import annotations
+import enum
 import random
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
+
+import requests
 
 from app.models import KlineData, Quote, TechnicalSummary
 from app.http_client import sina_client
@@ -70,49 +74,259 @@ def _sina_kline_get(url: str, retries: int = 0):
     return resp
 
 
-def _fetch_tencent_minute_kline(code: str, market: str, scale: int, days: int) -> list[KlineData]:
-    """腾讯分钟 K 线（ifzq.gtimg.cn，浏览器 UA + Referer + 指数退避重试）。
+# ============================================================
+# 分钟 K 多源熔断池（懒切换）
+# ============================================================
 
-    作为新浪 456 限流后的第二分钟线源。东方财富 push2his 从本机被 TCP 重置
-    （RemoteDisconnected），akshare 的分钟接口同样打该主机、故不可用；腾讯
-    ifzq.gtimg.cn 分钟线实测可用。失败返回空列表。
+class _SrcResult(enum.Enum):
+    """分钟 K 源单次 fetch 的结果分类。"""
+    OK = "ok"              # 拿到数据
+    THROTTLED = "throttled"  # 明确限流信号 → 熔断换源
+    TRANSIENT = "transient"  # 网络超时/重置/5xx/坏 JSON → 同源重试后可放弃本标的
+    EMPTY = "empty"          # 源响应正常但该标的无数据 → 不算限流
+
+
+_COOLDOWN_BASE = 30.0   # 首次限流冷却（秒）
+_COOLDOWN_CAP = 120.0   # 连续限流指数退避封顶（秒）
+
+
+class _MinuteSource:
+    """分钟 K 数据源。子类实现 fetch()，返回 (bars|None, _SrcResult)。
+
+    throttled_until 用 time.monotonic() 秒，<=now 视为可用；连续限流按指数退避
+    延长冷却（30→60→120s 封顶），成功一次即清零。新源只需实现 fetch 并按
+    priority 注册进 _MINUTE_SOURCES，路由逻辑无需改动。
     """
-    key = _TENCENT_MINUTE_KEY.get(scale, "m5")
-    bars_per_day = 240 // scale if scale else 48
-    lmt = max(days * bars_per_day, 120)
-    sym = _tencent_symbol(code, market)
-    url = f"{_TENCENT_KLINE_API}?param={sym},{key},,{lmt}"
-    for attempt in range(3):
-        try:
-            resp = sina_client._session.get(url, headers=_TENCENT_KLINE_HEADERS, timeout=10)
+
+    def __init__(self, name: str, priority: int, disabled: bool = False):
+        self.name = name
+        self.priority = priority
+        self.disabled = disabled
+        self._throttled_until = 0.0
+        self._throttle_strikes = 0
+
+    def fetch(self, code: str, market: str, scale: int, days: int):
+        raise NotImplementedError
+
+    def _is_throttled(self, now: float) -> bool:
+        return self._throttled_until > now
+
+    def _mark_throttled(self, now: float) -> None:
+        self._throttle_strikes += 1
+        self._throttled_until = now + min(
+            _COOLDOWN_BASE * (2 ** (self._throttle_strikes - 1)), _COOLDOWN_CAP
+        )
+
+    def _reset(self) -> None:
+        self._throttle_strikes = 0
+        self._throttled_until = 0.0
+
+
+# 分钟 K 专用无重试 session：requests.Retry 会把 456/429 吞成异常，需裸取状态码区分「限流」。
+_minute_session = requests.Session()
+_MINUTE_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+_SINA_MINUTE_HEADERS = {"User-Agent": _MINUTE_UA, "Referer": "https://finance.sina.com.cn"}
+
+
+def _minute_get(url: str, headers: dict):
+    """无自动重试 GET，返回 Response 或 None（仅网络层失败时为 None）。"""
+    try:
+        return _minute_session.get(url, headers=headers, timeout=10)
+    except Exception:
+        return None
+
+
+class _SinaMinuteSource(_MinuteSource):
+    """新浪 CN_MarketData.getKLineData 分钟 K。HTTP 456 为限流信号。"""
+
+    def fetch(self, code, market, scale, days):
+        prefix = {"SH": "sh", "SZ": "sz", "HK": "hk"}.get(market, "sh")
+        sina_code = f"{prefix}{code}"
+        bars_per_day = 240 // scale if scale else 48
+        datalen = max(days * bars_per_day, 120)
+        url = (
+            f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+            f"CN_MarketData.getKLineData?symbol={sina_code}&scale={scale}"
+            f"&ma=no&datalen={datalen}"
+        )
+        for attempt in range(3):
+            resp = _minute_get(url, _SINA_MINUTE_HEADERS)
+            if resp is None:  # 网络超时/连接错误
+                if attempt < 2:
+                    time.sleep(1.0 * (2 ** attempt) + random.uniform(0, 0.5))
+                continue
+            if resp.status_code in (456, 429, 403, 503):
+                return None, _SrcResult.THROTTLED
+            if resp.status_code != 200:
+                if attempt < 2:
+                    time.sleep(1.0 * (2 ** attempt) + random.uniform(0, 0.5))
+                continue
+            try:
+                data = resp.json()
+            except Exception:
+                if attempt < 2:
+                    time.sleep(1.0 * (2 ** attempt) + random.uniform(0, 0.5))
+                continue
+            if not data:
+                return None, _SrcResult.EMPTY
+            results: list[KlineData] = []
+            for item in data:
+                results.append(KlineData(
+                    date=item.get("day", ""),
+                    open=_sf(item.get("open")),
+                    high=_sf(item.get("high")),
+                    low=_sf(item.get("low")),
+                    close=_sf(item.get("close")),
+                    volume=_sf(item.get("volume")),
+                ))
+            return results, _SrcResult.OK
+        return None, _SrcResult.TRANSIENT
+
+
+class _TencentMinuteSource(_MinuteSource):
+    """腾讯 ifzq.gtimg.cn 分钟 K（浏览器 UA + Referer）。"""
+
+    def fetch(self, code, market, scale, days):
+        key = _TENCENT_MINUTE_KEY.get(scale, "m5")
+        bars_per_day = 240 // scale if scale else 48
+        lmt = max(days * bars_per_day, 120)
+        sym = _tencent_symbol(code, market)
+        url = f"{_TENCENT_KLINE_API}?param={sym},{key},,{lmt}"
+        for attempt in range(3):
+            resp = _minute_get(url, _TENCENT_KLINE_HEADERS)
             if resp is None:
-                raise RuntimeError("empty response")
-            payload = resp.json()
-        except Exception:
-            payload = None
-        if payload:
+                if attempt < 2:
+                    time.sleep(1.0 * (2 ** attempt) + random.uniform(0, 0.8))
+                continue
+            if resp.status_code in (429, 403, 503):
+                return None, _SrcResult.THROTTLED
+            if resp.status_code != 200:
+                if attempt < 2:
+                    time.sleep(1.0 * (2 ** attempt) + random.uniform(0, 0.8))
+                continue
+            try:
+                payload = resp.json()
+            except Exception:
+                if attempt < 2:
+                    time.sleep(1.0 * (2 ** attempt) + random.uniform(0, 0.8))
+                continue
+            # 腾讯 code!=0 表示错误（含限流）；code==0 但无 bars 视作该标的无数据
+            if payload.get("code") not in (0, "0"):
+                return None, _SrcResult.THROTTLED
             node = ((payload.get("data") or {}).get(sym) or {})
             bars = node.get(key) or []
-            if bars:
-                results: list[KlineData] = []
-                for bar in bars:
-                    if not isinstance(bar, (list, tuple)) or len(bar) < 6:
-                        continue
-                    ts = str(bar[0])
-                    # 腾讯 m5 时间形如 YYYYMMDDHHmm，转成可读格式
-                    date = (
-                        f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} {ts[8:10]}:{ts[10:12]}:00"
-                        if len(ts) >= 12 else ts
-                    )
-                    results.append(KlineData(
-                        date=date, open=_sf(bar[1]), close=_sf(bar[2]),
-                        high=_sf(bar[3]), low=_sf(bar[4]), volume=_sf(bar[5]),
-                    ))
-                if results:
-                    return results
-        if attempt < 2:
-            delay = 1.0 * (2 ** attempt) + random.uniform(0, 0.8)
-            time.sleep(delay)
+            if not bars:
+                return None, _SrcResult.EMPTY
+            results: list[KlineData] = []
+            for bar in bars:
+                if not isinstance(bar, (list, tuple)) or len(bar) < 6:
+                    continue
+                ts = str(bar[0])
+                # 腾讯 m5 时间形如 YYYYMMDDHHmm，转成可读格式
+                date = (
+                    f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]} {ts[8:10]}:{ts[10:12]}:00"
+                    if len(ts) >= 12 else ts
+                )
+                results.append(KlineData(
+                    date=date, open=_sf(bar[1]), close=_sf(bar[2]),
+                    high=_sf(bar[3]), low=_sf(bar[4]), volume=_sf(bar[5]),
+                ))
+            if results:
+                return results, _SrcResult.OK
+            return None, _SrcResult.EMPTY
+        return None, _SrcResult.TRANSIENT
+
+
+# 分钟 K 源池：按 priority 升序选择；disabled=True 表示已知不可用（如东财 push2his 被封）。
+_MINUTE_SOURCES: list[_MinuteSource] = [
+    _SinaMinuteSource("sina", 1),
+    _TencentMinuteSource("tencent", 2),
+    # 东财/AKShare 分钟源（push2his 本机被 TCP 重置）→ 恢复后把 disabled 改 False 即可
+    # _MinuteSource("eastmoney", 3, disabled=True),  # 需实现 fetch
+]
+_MINUTE_POOL_LOCK = threading.RLock()
+_current_minute_source: Optional[_MinuteSource] = None
+
+
+def _pick_first_healthy(now: float) -> Optional[_MinuteSource]:
+    """按优先级返回第一个未熔断、未禁用的源；全断返回 None。"""
+    for src in sorted(_MINUTE_SOURCES, key=lambda s: s.priority):
+        if not src.disabled and not src._is_throttled(now):
+            return src
+    return None
+
+
+def _ensure_current(now: float) -> Optional[_MinuteSource]:
+    """懒切换：当前源仍可用则继续用；否则按优先级重选（不主动回落到高优先级源）。"""
+    global _current_minute_source
+    cur = _current_minute_source
+    if cur is not None and not cur.disabled and not cur._is_throttled(now):
+        return cur
+    _current_minute_source = _pick_first_healthy(now)
+    return _current_minute_source
+
+
+def _pick_next_healthy(tried: set, now: float) -> Optional[_MinuteSource]:
+    """返回优先级最高、未在本轮试过、且未熔断/未禁用的源；无则 None。"""
+    for src in sorted(_MINUTE_SOURCES, key=lambda s: s.priority):
+        if id(src) in tried or src.disabled or src._is_throttled(now):
+            continue
+        return src
+    return None
+
+
+def _fetch_minute_pooled(code: str, market: str, scale: int, days: int) -> list[KlineData]:
+    """分钟 K 多源懒切换入口。
+
+    懒切换：一直用当前源；当前源限流（THROTTLED）才熔断并按优先级换下一个可用源；
+    当前源「正常但无数据」（EMPTY，如新浪不支持 scale=1）则不熔断、落下一个源。
+    全断则 fail-fast 返回空，冷却到期后由下一次调用自然重试（不阻塞调用方）。
+    """
+    global _current_minute_source
+    with _MINUTE_POOL_LOCK:
+        src = _ensure_current(time.monotonic())
+    if src is None:
+        return []
+
+    tried: set = set()
+    while src is not None and len(tried) <= len(_MINUTE_SOURCES):
+        tried.add(id(src))
+        bars, result = src.fetch(code, market, scale, days)
+
+        if result == _SrcResult.OK:
+            src._reset()
+            return bars or []
+
+        # 网络瞬时错误：本标的放弃（源内部已重试），不换源
+        if result == _SrcResult.TRANSIENT:
+            return []
+
+        # THROTTLED（限流）记冷却并打日志；EMPTY（正常但无数据）不熔断。两者都落下一个源。
+        if result == _SrcResult.THROTTLED:
+            now = time.monotonic()
+            src._mark_throttled(now)
+            with _MINUTE_POOL_LOCK:
+                nxt = _pick_next_healthy(tried, time.monotonic())
+                _current_minute_source = nxt
+            if nxt is None:
+                log.warning(
+                    f"[分钟K熔断] {src.name} 限流(冷却{src._throttled_until - now:.0f}s) → "
+                    f"全源不可用，{code} scale={scale} 本次返回空"
+                )
+            else:
+                log.warning(
+                    f"[分钟K熔断] {src.name} 限流(冷却{src._throttled_until - now:.0f}s) → "
+                    f"切换 {nxt.name}"
+                )
+            src = nxt
+            continue
+
+        # EMPTY：源正常但该标的无数据，不熔断，落下一个源
+        src._reset()
+        with _MINUTE_POOL_LOCK:
+            src = _pick_next_healthy(tried, time.monotonic())
+            _current_minute_source = src
+
     return []
 
 
@@ -210,83 +424,11 @@ def _fetch_hk_minute_kline(code: str, scale: int, days: int = 2) -> list[KlineDa
     return []
 
 
-def _fetch_min5_remote(code: str, market: str) -> list[KlineData]:
-    """远端拉 5 分钟 K 线（新浪 → 腾讯 → AKShare），供 min5_local 缓存层兜底。
-
-    固定 scale=5 / days=2 / datalen=120，即原 fetch_historical_kline 对 scale<240
-    生效的分钟线链路。返回空列表表示多源均失败。
-    """
-    if market == "HK":
-        return _fetch_hk_minute_kline(code, 5, days=2)
-
-    prefix = {"SH": "sh", "SZ": "sz", "HK": "hk"}.get(market, "sh")
-    sina_code = f"{prefix}{code}"
-    url = (
-        f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-        f"CN_MarketData.getKLineData?symbol={sina_code}&scale=5"
-        f"&ma=no&datalen=120"
-    )
-
-    resp = _sina_kline_get(url, retries=2)
-    if resp is not None:
-        try:
-            data = resp.json()
-            if data:
-                results: list[KlineData] = []
-                for item in data:
-                    results.append(KlineData(
-                        date=item.get("day", ""),
-                        open=_sf(item.get("open")),
-                        high=_sf(item.get("high")),
-                        low=_sf(item.get("low")),
-                        close=_sf(item.get("close")),
-                        volume=_sf(item.get("volume")),
-                    ))
-                if results:
-                    return results
-        except Exception as e:
-            log.warning(f"5分钟K线解析失败 {code}: {e}")
-
-    # 新浪失败 → 腾讯分钟线
-    tencent_k = _fetch_tencent_minute_kline(code, market, scale=5, days=2)
-    if tencent_k:
-        return tencent_k
-
-    # 腾讯失败 → AKShare 分钟兜底
-    try:
-        import akshare as ak
-        is_etf = code.startswith(("51", "56", "58", "15", "16", "18"))
-        if is_etf:
-            df = ak.fund_etf_hist_min_em(symbol=code, period="5")
-        else:
-            df = ak.stock_zh_a_hist_min_em(symbol=code, period="5")
-        if df is not None and not df.empty:
-            df = df.tail(120).reset_index(drop=True)
-            results = []
-            for _, row in df.iterrows():
-                results.append(KlineData(
-                    date=str(row.get("时间", "")),
-                    open=_sf(row.get("开盘")),
-                    high=_sf(row.get("最高")),
-                    low=_sf(row.get("最低")),
-                    close=_sf(row.get("收盘")),
-                    volume=_sf(row.get("成交量")),
-                ))
-            if results:
-                return results
-    except ImportError:
-        pass
-    except Exception as e:
-        log.warning(f"AKShare 5分钟K线获取失败 {code}: {e}")
-
-    log.warning(f"5分钟K线数据获取失败: {code}")
-    return []
-
-
 def fetch_historical_kline(code: str, market: str, days: int = 30, scale: int = 240) -> list[KlineData]:
     """获取K线数据（多源兜底）
 
-    日线：新浪 → 同花顺 → AKShare；分钟线：新浪(退避重试) → 腾讯 → AKShare。
+    日线：新浪 → 同花顺 → AKShare；分钟线（scale<240）：多源熔断池懒切换
+    （新浪 ⇄ 腾讯，新浪 456 即熔断换源、全断 fail-fast）。
 
     Args:
         code: 股票代码
@@ -298,13 +440,13 @@ def fetch_historical_kline(code: str, market: str, days: int = 30, scale: int = 
         K线数据列表（按时间升序）
     """
     # 5 分钟 K 线走本地 duckdb 缓存：先查库、只补增量、当天首次访问清理历史，
-    # 避免盯盘线程 + 多个 skill 高频打新浪 scale=5 接口触发 456 限流。
+    # 避免盯盘线程 + 多个 skill 高频打远端分钟接口触发限流。
     if scale == 5:
         from app import min5_local
         cached = min5_local.try_read_fresh(code, market)
         if cached is not None:
             return cached
-        remote = _fetch_min5_remote(code, market)
+        remote = _fetch_minute_pooled(code, market, 5, 2)
         if remote:
             min5_local.write(code, market, remote)
         return remote
@@ -315,15 +457,15 @@ def fetch_historical_kline(code: str, market: str, days: int = 30, scale: int = 
             return _fetch_hk_daily_kline(code, days)
         return _fetch_hk_minute_kline(code, scale, days)
 
+    # 分钟线（scale<240，含 1/15/30/60）：走多源熔断池懒切换。
+    if scale < 240:
+        return _fetch_minute_pooled(code, market, scale, days)
+
+    # 日线（scale>=240）：新浪 → 同花顺 → AKShare
     prefix = {"SH": "sh", "SZ": "sz", "HK": "hk"}.get(market, "sh")
     sina_code = f"{prefix}{code}"
 
-    # 分钟线需要更多 bar 数来覆盖足够天数
-    if scale < 240:
-        bars_per_day = 240 // scale
-        datalen = max(days * bars_per_day, 120)
-    else:
-        datalen = days
+    datalen = days
 
     url = (
         f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
@@ -331,7 +473,7 @@ def fetch_historical_kline(code: str, market: str, days: int = 30, scale: int = 
         f"&ma=no&datalen={datalen}"
     )
 
-    resp = _sina_kline_get(url, retries=2 if scale < 240 else 0)
+    resp = _sina_kline_get(url, retries=0)
     if resp is not None:
         try:
             data = resp.json()
@@ -351,81 +493,51 @@ def fetch_historical_kline(code: str, market: str, days: int = 30, scale: int = 
         except Exception as e:
             log.warning(f"K线数据解析失败 {code}: {e}")
 
-    # 同花顺兜底（仅日线；分钟线 THS 不支持）
-    if scale >= 240:
-        try:
-            from app import hithink
-            ths_k = hithink.fetch_daily_kline(code, market, days=days)
-            if ths_k:
-                results = [
-                    KlineData(
-                        date=it.get("date", ""),
-                        open=_sf(it.get("open")),
-                        high=_sf(it.get("high")),
-                        low=_sf(it.get("low")),
-                        close=_sf(it.get("close")),
-                        volume=_sf(it.get("volume")),
-                    )
-                    for it in ths_k
-                ]
-                if results:
-                    return results
-        except Exception as e:
-            log.warning(f"同花顺K线数据获取失败 {code}: {e}")
+    # 同花顺兜底（日线）
+    try:
+        from app import hithink
+        ths_k = hithink.fetch_daily_kline(code, market, days=days)
+        if ths_k:
+            results = [
+                KlineData(
+                    date=it.get("date", ""),
+                    open=_sf(it.get("open")),
+                    high=_sf(it.get("high")),
+                    low=_sf(it.get("low")),
+                    close=_sf(it.get("close")),
+                    volume=_sf(it.get("volume")),
+                )
+                for it in ths_k
+            ]
+            if results:
+                return results
+    except Exception as e:
+        log.warning(f"同花顺K线数据获取失败 {code}: {e}")
 
-    # 分钟线：新浪失败后先走腾讯分钟线（东财 push2his 从本机被 TCP 重置，不可用）
-    if scale < 240:
-        tencent_k = _fetch_tencent_minute_kline(code, market, scale, days)
-        if tencent_k:
-            return tencent_k
-
-    # 新浪/同花顺/东财均失败，尝试 AKShare 兜底
+    # 新浪/同花顺均失败，尝试 AKShare 日线兜底
     try:
         import akshare as ak
         # ETF/LOF 基金代码需用 fund_etf_* 接口（stock_zh_a_* 只支持股票，会报 NoneType 错误）
         is_etf = code.startswith(("51", "56", "58", "15", "16", "18"))
-        if scale < 240:
-            # 分钟级兜底（5分钟/15分钟等）
-            period_map = {5: "5", 15: "15", 30: "30", 60: "60"}
-            period = period_map.get(scale, "5")
-            if is_etf:
-                df = ak.fund_etf_hist_min_em(symbol=code, period=period)
-            else:
-                df = ak.stock_zh_a_hist_min_em(symbol=code, period=period)
-            if df is not None and not df.empty:
-                df = df.tail(120).reset_index(drop=True)
-                results = []
-                for _, row in df.iterrows():
-                    results.append(KlineData(
-                        date=str(row.get("时间", "")),
-                        open=_sf(row.get("开盘")),
-                        high=_sf(row.get("最高")),
-                        low=_sf(row.get("最低")),
-                        close=_sf(row.get("收盘")),
-                        volume=_sf(row.get("成交量")),
-                    ))
-                if results:
-                    return results
+        # 日线兜底
+        if is_etf:
+            df = ak.fund_etf_hist_em(symbol=code, period="daily", adjust="qfq")
         else:
-            # 日线兜底
-            if is_etf:
-                df = ak.fund_etf_hist_em(symbol=code, period="daily", adjust="qfq")
-            else:
-                df = ak.stock_zh_a_hist(symbol=code, period="daily", adjust="qfq", start_date="", end_date="")
-            if df is not None and not df.empty:
-                df = df.tail(days).reset_index(drop=True)
-                results = []
-                for _, row in df.iterrows():
-                    results.append(KlineData(
-                        date=str(row.get("日期", "")),
-                        open=_sf(row.get("开盘")),
-                        high=_sf(row.get("最高")),
-                        low=_sf(row.get("最低")),
-                        close=_sf(row.get("收盘")),
-                        volume=_sf(row.get("成交量")),
-                    ))
-                if results:
-                    return results
+            df = ak.stock_zh_a_hist(symbol=code, period="daily", adjust="qfq", start_date="", end_date="")
+        if df is not None and not df.empty:
+            df = df.tail(days).reset_index(drop=True)
+            results = []
+            for _, row in df.iterrows():
+                results.append(KlineData(
+                    date=str(row.get("日期", "")),
+                    open=_sf(row.get("开盘")),
+                    high=_sf(row.get("最高")),
+                    low=_sf(row.get("最低")),
+                    close=_sf(row.get("收盘")),
+                    volume=_sf(row.get("成交量")),
+                ))
+            if results:
+                return results
     except ImportError:
         pass
     except Exception as e:
