@@ -45,6 +45,7 @@ from app.miaoxiang import MXClient
 from app.models import WatchItem, Quote
 from app.helpers import _detect_market
 from app.data_fetcher import fetch_quotes, fetch_major_indices, _fetch_em_clist
+from app.hithink import fetch_all_market_snapshot
 from app import technical as T
 from app.technical import fetch_historical_kline
 from app.t0_monitor import evaluate_position_signal, evaluate_t0_measure
@@ -102,20 +103,42 @@ def _print_market_env():
 
     up = down = flat = 0
     total_amount = 0.0
+    breadth_ok = False
+    # 广度优先同花顺全市场快照（稳定、约 6 页拉满、不受 push2 反爬影响）；失败回退东财 clist
     try:
-        for it in _fetch_em_clist(_FS_ALL_A, _EM_BREADTH_FIELDS, fid="f3"):
-            chg = CR._num(it.get("f3"))
-            if chg is None:
-                continue
-            if chg > 0:
-                up += 1
-            elif chg < 0:
-                down += 1
-            else:
-                flat += 1
-            total_amount += CR._num(it.get("f6")) or 0.0
+        snap = fetch_all_market_snapshot()
+        if len(snap) >= 4500:
+            for it in snap:
+                chg = CR._num(it.get("price_change_ratio_pct"))
+                if chg is None:
+                    continue
+                if chg > 0:
+                    up += 1
+                elif chg < 0:
+                    down += 1
+                else:
+                    flat += 1
+                total_amount += CR._num(it.get("turnover")) or 0.0
+            breadth_ok = True
     except Exception:
         pass
+    if not breadth_ok:
+        up = down = flat = 0
+        total_amount = 0.0
+        try:
+            for it in _fetch_em_clist(_FS_ALL_A, _EM_BREADTH_FIELDS, fid="f3"):
+                chg = CR._num(it.get("f3"))
+                if chg is None:
+                    continue
+                if chg > 0:
+                    up += 1
+                elif chg < 0:
+                    down += 1
+                else:
+                    flat += 1
+                total_amount += CR._num(it.get("f6")) or 0.0
+        except Exception:
+            pass
 
     if not idx_parts and not (up + down + flat):
         print("  ⚠️ 大盘环境数据不可达（跳过环境层）")
