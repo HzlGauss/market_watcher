@@ -47,7 +47,7 @@ except Exception:
     pass
 
 from app.helpers import _detect_market
-from app.technical import _fetch_tencent_minute_kline
+from app.technical import _fetch_minute_pooled
 
 # 目标范围：A 股（60/68/00/30）+ 场内 ETF/LOF（51/56/58/15/16/18）
 _TARGET_PREFIXES = ("60", "68", "00", "30", "51", "56", "58", "15", "16", "18")
@@ -130,7 +130,7 @@ def _resolve_targets(arg: str) -> list[tuple[str, str]]:
 def _analyze(code: str, market: str) -> dict:
     """单标的尾盘资金方向分析。返回 ok/note + drift/价格/竞价量/当日涨跌。"""
     out = {"code": code, "market": market, "ok": False, "note": ""}
-    bars = _fetch_tencent_minute_kline(code, market, scale=1, days=2)
+    bars = _fetch_minute_pooled(code, market, scale=1, days=2)
     if not bars:
         out["note"] = "无 1 分钟 K 数据"
         return out
