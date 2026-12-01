@@ -109,6 +109,12 @@ py tools/sync_etf_kline.py full     # 全历史回填（分片覆盖 5 年窗口
 py tools/sync_etf_kline.py daily    # 收盘后增量（近 250 交易日 upsert 自愈缺口）
 py tools/sync_etf_kline.py status   # 落盘状态
 
+# Sync ETF share (official 盘后申赎口径份额) to local DuckDB (etf_share.duckdb)
+py tools/sync_etf_share.py full [--days 250]     # 全历史回填最近 N 交易日（上交所逐日，免费无 key）
+py tools/sync_etf_share.py daily [--days 5]      # 收盘后增量（上交所自愈最近 N 日 + 深交所快照 T+1）
+py tools/sync_etf_share.py status [代码...]       # 落盘状态 + 最新净申赎
+py tools/sync_etf_share.py net <代码> [--days N]  # 单只 ETF 近 N 日净申购/净赎回序列
+
 # Bottoming scan (磨底：止跌横盘缩量打底阶段扫描)
 py .claude/skills/bottoming/scan_bottoming.py <板块/行业|白马蓝筹|CSV路径|全市场> [输出数量]
 py .claude/skills/bottoming/backtest_bottoming.py [回测日期数]
@@ -183,6 +189,7 @@ py tools/local_query.py <代码> [名称] [日K天数]
 | 历史日K（前复权，持仓ETF） | `data/etf_kline.duckdb`（marketdb dump 无 ETF，另建） | `app/etf_kline_local.read_daily(code, market)`（`fetch_daily_local_first` 对 ETF 号段自动走此库） |
 | 当日资金流（五档净流入时序） | `data/fund_flow_intraday.duckdb` | `app/intraday_store.latest_snapshot(code)` |
 | 5分钟K（保留15自然日） | `data/min5.duckdb` | `app/min5_local.read_history(code, market)` |
+| ETF份额（官方盘后申赎口径：沪市逐日精确 + 深市快照T+1推断） | `data/etf_share.duckdb` | `app/etf_share_local.net_subscribe(code, days)`（净申赎=当日-上日份额） |
 | 行业景气落库 | `data/sector_beta.duckdb` | sector-beta skill |
 
 一键查全部：`py tools/local_query.py <代码> [名称] [日K天数]`。三张报表同步到最新报告期、估值逐日同步到当日，故「净利同比 / PB分位」这类对比先跑本地，别去 WebSearch。

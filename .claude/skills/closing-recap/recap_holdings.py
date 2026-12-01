@@ -4,7 +4,7 @@
 
 轻量版：不拉基本面/估值分位/研报/筹码（那些留给 stock-analysis 单只深挖），
 聚焦收盘复盘真正需要的三件事——今日涨跌、趋势阶段、主力资金方向。
-个股走「主力=超大单+大单」口径；ETF 走「主力净流入 + 净申购额」申赎口径。
+个股走「主力=超大单+大单」口径；ETF 走「主力净流入 + 净申赎」申赎口径（本地官方份额优先，妙想估算值兜底）。
 
 用法:
     py .claude/skills/closing-recap/recap_holdings.py
@@ -109,6 +109,18 @@ def _fmt_amt(v):
 def _fmt_price(v):
     """价格 -> 两位小数字符串（None -> --）。"""
     return f"{v:.2f}" if v is not None else "  --"
+
+
+def _fmt_shares(v):
+    """基金份额变化（份）自适应格式化（亿份/万份），None -> --。"""
+    if v is None:
+        return "  --"
+    a = abs(v)
+    if a >= 1e8:
+        return f"{v / 1e8:+.2f}亿份"
+    if a >= 1e4:
+        return f"{v / 1e4:+.0f}万份"
+    return f"{v:+.0f}份"
 
 
 def _is_etf(code):
@@ -305,6 +317,57 @@ def _fetch_etf_flow(mx, code, name):
     return main_net, sub
 
 
+def _local_share_net(code):
+    """本地 ETF 份额 → 最新一日净申赎（份），无数据返回 None。
+
+    返回 (delta_shares, stat_date) 或 None。delta = 当日份额 - 上日份额（+净申购/-净赎回）。
+    沪市（51/52/56/58）份额来自上交所官方、日期精确；深市（15/16/18）份额来自
+    fund.szse.cn 快照、日期按 T+1 推断。两者都落在 etf_share.duckdb，权威性高于妙想。
+    无足够数据（如深市快照不足两日）返回 None，由调用方回退妙想周级。
+    """
+    try:
+        from app import etf_share_local
+        ns = etf_share_local.net_subscribe(code, days=5)
+    except Exception:
+        return None
+    if not ns:
+        return None
+    td, _prev, _shares, delta = ns[-1]
+    if delta is None:
+        return None
+    return delta, td
+
+
+def _fetch_etf_share_weekly(mx, code, name):
+    """妙想「基金份额变化」区间聚合（周级）→ (delta_shares, period)，无数据返回 None。
+
+    这是妙想对 ETF 唯一还靠谱的申赎口径（日频「基金份额变化」未填充、全 0；「净申购额
+    估算值」量级失真，均不可用）。period 为区间字符串（如「2026-11-24~2026-12-01」）。
+    """
+    if mx is None:
+        return None
+    try:
+        tables = mx.query_structured(f"{code} {name} 基金份额变化".strip())
+    except Exception:
+        return None
+    for t in tables:
+        cols = t.get("columns") or []
+        rows = t.get("rows") or []
+        if not rows:
+            continue
+        share_col = next((c for c in cols if "份额变化" in c), None)
+        date_col = next((c for c in cols if "日期" in c), cols[0] if cols else None)
+        if not share_col:
+            continue
+        for row in rows:
+            period = str(row.get(date_col) or "") if date_col else ""
+            val = _parse_amount(str(row.get(share_col)).replace("份", ""))
+            if val is None or val == 0:
+                continue  # 跳过 0（日频未填充占位）与解析失败
+            return val, period
+    return None
+
+
 # ---------------------------------------------------------------- 主力意图归类
 
 def _classify_intent(stage, box, flow, chg):
@@ -366,15 +429,21 @@ def _classify_intent(stage, box, flow, chg):
 
 
 def _classify_etf_intent(flow):
-    """ETF 机构配置方向：机构加仓 / 机构撤离 / 中性，基于申赎口径而非庄家控盘。"""
+    """ETF 机构配置方向：机构加仓 / 机构撤离 / 中性，基于申赎口径而非庄家控盘。
+
+    净申赎值优先本地官方份额变化（份，沪市精确/深市快照），缺则妙想周级「基金份额变化」；
+    只取符号，单位无关，故统一按 >0 净申赎（加仓）/ <0 净赎回（撤离）归类。注意妙想周级
+    是区间聚合，符号反映的是近一周而非单日。
+    """
     sub = flow.get("net_subscribe")
     if sub is None:
-        return "中性", "净申购数据缺失"
+        return "中性", "净申赎数据缺失"
+    src_tag = {"深市快照": "·深快照", "妙想周级": "·妙想周"}.get(flow.get("sub_src"), "")
     if sub > 0:
-        return "机构加仓", "净申购为正"
+        return "机构加仓", f"净申赎为正{src_tag}"
     if sub < 0:
-        return "机构撤离", "净赎回"
-    return "中性", "净申购≈0"
+        return "机构撤离", f"净赎回{src_tag}"
+    return "中性", "净申赎≈0"
 
 
 # ---------------------------------------------------------------- 输出
@@ -431,7 +500,16 @@ def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage
         src_txt = "·本地"
     if is_etf:
         sub = flow.get("net_subscribe")
-        print(f"  资金: 主力 {_fmt_amt(today_main)}{src_txt} | 净申购 {_fmt_amt(sub)}")
+        src = flow.get("sub_src")
+        if src == "本地份额" and sub is not None:
+            sub_txt = f"{_fmt_shares(sub)}·{flow.get('sub_date')}"
+        elif src == "深市快照" and sub is not None:
+            sub_txt = f"{_fmt_shares(sub)}·{flow.get('sub_date')}(深快照)"
+        elif src == "妙想周级" and sub is not None:
+            sub_txt = f"{_fmt_shares(sub)}·{flow.get('sub_date')}(妙想周)"
+        else:
+            sub_txt = "  --"
+        print(f"  资金: 主力 {_fmt_amt(today_main)}{src_txt} | 净申赎 {sub_txt}")
         print(f"  机构方向:{intent}")
     else:
         parts = [f"今日主力 {_fmt_amt(today_main)}{src_txt}"]
@@ -521,12 +599,22 @@ def main():
                 local_main = local_flow["main_net"]
         # 资金流（个股/ETF 分口径）
         if is_etf:
-            main_net, sub = _fetch_etf_flow(mx, code, name)
+            main_net, _ = _fetch_etf_flow(mx, code, name)  # 只取主力净流入，忽略妙想「净申购额估算值」（失真）
+            sub = sub_src = sub_date = None
+            share = _local_share_net(code)
+            if share is not None:
+                # 本地官方份额优先：沪市精确日期 / 深市快照 T+1 推断
+                sub, sub_date = share
+                sub_src = "深市快照" if code.startswith(("15", "16", "18")) else "本地份额"
+            else:
+                wk = _fetch_etf_share_weekly(mx, code, name)  # 妙想周级兜底（估算值失真、日频未填充）
+                if wk is not None:
+                    sub, sub_src, sub_date = wk[0], "妙想周级", wk[1]
             main_src, main_ts = "妙想", None
             if local_main is not None:
                 main_net, main_src, main_ts = local_main, "本地", local_flow.get("ts")
-            flow = {"today_main": main_net, "net_subscribe": sub, "cum5": None, "consec": 0,
-                    "consec_sign": 0, "main_src": main_src, "main_ts": main_ts}
+            flow = {"today_main": main_net, "net_subscribe": sub, "sub_src": sub_src, "sub_date": sub_date,
+                    "cum5": None, "consec": 0, "consec_sign": 0, "main_src": main_src, "main_ts": main_ts}
             main_inflow_1d = main_net / 1e8 if main_net is not None else None
             main_inflow_5d = None
         else:

@@ -86,7 +86,7 @@ def _show_menu() -> str:
     print(f"  {Color.CYAN}D{Color.RESET}. Dragon Tiger Deep Analysis (龙虎榜深度分析)")
     print(f"  {Color.CYAN}W{Color.RESET}. Weekly Review (周报·持仓+自选)")
     print(f"  {Color.CYAN}M{Color.RESET}. Miaoxiang AI (东方财富妙想)")
-    print(f"  {Color.CYAN}U{Color.RESET}. Data Sync (日K + 估值 + 持仓ETF 本地库更新)")
+    print(f"  {Color.CYAN}U{Color.RESET}. Data Sync (日K + 估值 + 持仓ETF日K/份额 本地库更新)")
     print(f"  {Color.CYAN}F{Color.RESET}. Financial Statements Sync (三张报表落库·财报季后)")
     print(f"  {Color.CYAN}B{Color.RESET}. Blue-Chip / White-Horse Screen (白马蓝筹筛选·本地库)")
     print(f"  {Color.CYAN}0{Color.RESET}. Exit")
@@ -992,10 +992,11 @@ def _run_data_sync() -> None:
     第三项走 app/regime.py --update：离线重算分层广度 regime（站上MA20占比 → 牛/熊/震荡），
     供盘中买卖门控用（scan_position / left-side / right-side 等热路径只做 JSON 查表）。
     第四项走 tools/sync_etf_kline.py daily：持仓 ETF 日K 落盘（marketdb dump 无 ETF，另建 etf_kline.duckdb）。
+    第五项走 tools/sync_etf_share.py daily：持仓 ETF 份额落盘（官方盘后申赎口径，另建 etf_share.duckdb）。
     """
     print(f"\n{Color.BOLD}{Color.CYAN}🔄 数据更新（本地行情库）{Color.RESET}")
-    print(f"{Color.DIM}  ① 日K增量同步（补齐到最近交易日）  ② 估值快照累积（PE/PB 历史分位每日积累）  ③ regime 重算（广度牛熊）  ④ 持仓ETF日K落盘{Color.RESET}")
-    print(f"{Color.DIM}  提示：日K为 T+1 发布，开盘前同步可补齐到上一交易日；估值需每日收盘后累积。{Color.RESET}\n")
+    print(f"{Color.DIM}  ① 日K增量同步（补齐到最近交易日）  ② 估值快照累积（PE/PB 历史分位每日积累）  ③ regime 重算（广度牛熊）  ④ 持仓ETF日K落盘  ⑤ 持仓ETF份额落盘（申赎口径）{Color.RESET}")
+    print(f"{Color.DIM}  提示：日K为 T+1 发布，开盘前同步可补齐到上一交易日；估值需每日收盘后累积；ETF份额当晚 17:30 后陆续发布、22:00 稳妥。{Color.RESET}\n")
     _run_marketdb_steps([
         ("日K 增量同步", ["sync"]),
         ("估值快照累积", ["sync-valuation", "--all"]),
@@ -1015,6 +1016,9 @@ def _run_data_sync() -> None:
     # ④ 持仓 ETF 日K 落盘（marketdb dump 无 ETF，另建 data/etf_kline.duckdb）
     _run_etf_kline_sync()
 
+    # ⑤ 持仓 ETF 份额落盘（官方盘后申赎口径，另建 data/etf_share.duckdb）
+    _run_etf_share_sync()
+
 
 def _run_etf_kline_sync() -> None:
     """持仓 ETF 日K 落盘（tools/sync_etf_kline.py daily）。
@@ -1033,6 +1037,25 @@ def _run_etf_kline_sync() -> None:
             print(f"{Color.YELLOW}  ⚠️ 持仓 ETF 日K 落盘退出码 {rc}（可能缺 duckdb 或同花顺限流，稍后重试）{Color.RESET}\n")
     except Exception as e:
         print(f"{Color.RED}  ❌ 持仓 ETF 日K 落盘失败: {e}{Color.RESET}\n")
+
+
+def _run_etf_share_sync() -> None:
+    """持仓 ETF 份额落盘（tools/sync_etf_share.py daily，官方盘后申赎口径）。
+
+    需要 akshare（fund_etf_scale_sse）+ duckdb（etf_share_local.write_batch）同一解释器。
+    上交所当日份额 17:30 后陆续发布、22:00 稳妥，收盘后跑 daily 拿最新已公布交易日。
+    """
+    tool = BASE_DIR / "tools" / "sync_etf_share.py"
+    py = os.environ.get("MARKETDB_PYTHON") or sys.executable
+    print(f"{Color.BOLD}持仓 ETF 份额落盘（申赎口径）:{Color.RESET}")
+    try:
+        rc = subprocess.run([py, str(tool), "daily"], cwd=str(BASE_DIR)).returncode
+        if rc == 0:
+            print(f"{Color.GREEN}  ✅ 持仓 ETF 份额落盘完成{Color.RESET}\n")
+        else:
+            print(f"{Color.YELLOW}  ⚠️ 持仓 ETF 份额落盘退出码 {rc}（可能缺 duckdb/akshare 或上交所限流，稍后重试）{Color.RESET}\n")
+    except Exception as e:
+        print(f"{Color.RED}  ❌ 持仓 ETF 份额落盘失败: {e}{Color.RESET}\n")
 
 
 def _run_financials_sync() -> None:

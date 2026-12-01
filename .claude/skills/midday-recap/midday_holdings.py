@@ -15,7 +15,8 @@
     py .claude/skills/midday-recap/midday_holdings.py
 
 午间休市（11:30–13:00）跑。上午收盘价用实时快照(新浪/腾讯)，上午主力用本地 fund_flow_intraday 最后一条
-（须覆盖到 11:15 之后，否则回退妙想），近5日/连续天数/ETF净申购走妙想兜底。
+（须覆盖到 11:15 之后，否则回退妙想），近5日/连续天数走妙想兜底；ETF净申赎优先本地官方份额
+（上一交易日，T+1 盘后发布、盘中无当日份额），深市 ETF 或无本地份额时回退妙想。
 """
 import sys
 from datetime import date, datetime
@@ -226,7 +227,16 @@ def _print_block(it, board, is_etf, q, klines, ts, box, stage, flow, pos_sig, t0
         src_txt = "·本地"
     if is_etf:
         sub = flow.get("net_subscribe")
-        print(f"  资金: 上午主力 {CR._fmt_amt(today_main)}{src_txt} | 净申购 {CR._fmt_amt(sub)}")
+        src = flow.get("sub_src")
+        if src == "本地份额" and sub is not None:
+            sub_txt = f"{CR._fmt_shares(sub)}·{flow.get('sub_date')}"
+        elif src == "深市快照" and sub is not None:
+            sub_txt = f"{CR._fmt_shares(sub)}·{flow.get('sub_date')}(深快照)"
+        elif src == "妙想周级" and sub is not None:
+            sub_txt = f"{CR._fmt_shares(sub)}·{flow.get('sub_date')}(妙想周)"
+        else:
+            sub_txt = "  --"
+        print(f"  资金: 上午主力 {CR._fmt_amt(today_main)}{src_txt} | 净申赎 {sub_txt}")
     else:
         parts = [f"上午主力 {CR._fmt_amt(today_main)}{src_txt}"]
         if cum5:
@@ -346,11 +356,21 @@ def main():
 
         # 资金流（个股/ETF 分口径）
         if is_etf:
-            main_net, sub = (mx and CR._fetch_etf_flow(mx, code, name)) or (None, None)
+            main_net, _ = (mx and CR._fetch_etf_flow(mx, code, name)) or (None, None)  # 忽略失真估算值
+            sub = sub_src = sub_date = None
+            share = CR._local_share_net(code)
+            if share is not None:
+                # 本地官方份额优先；中午跑的份额是上一交易日（T+1 盘后发布，盘中无当日份额）
+                sub, sub_date = share
+                sub_src = "深市快照" if code.startswith(("15", "16", "18")) else "本地份额"
+            else:
+                wk = CR._fetch_etf_share_weekly(mx, code, name)  # 妙想周级兜底
+                if wk is not None:
+                    sub, sub_src, sub_date = wk[0], "妙想周级", wk[1]
             if local_main is not None:
                 main_net = local_main
-            flow = {"today_main": main_net, "net_subscribe": sub, "cum5": None, "consec": 0,
-                    "consec_sign": 0, "main_src": main_src, "main_ts": main_ts}
+            flow = {"today_main": main_net, "net_subscribe": sub, "sub_src": sub_src, "sub_date": sub_date,
+                    "cum5": None, "consec": 0, "consec_sign": 0, "main_src": main_src, "main_ts": main_ts}
             main_inflow_1d = main_net / 1e8 if main_net is not None else None
             main_inflow_5d = None
         else:
