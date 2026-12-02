@@ -5,7 +5,8 @@
     1. 拉目标池每标的的腾讯 m1（1 分钟 K，近 2 日）
     2. 提取当日 14:56（连续竞价末分钟）与 15:00（收盘竞价定盘）两根
     3. drift = (15:00 收盘价 − 14:56 价) / 14:56 价，按 drift 降序排名
-    4. 输出「尾盘抢筹拉升 / 砸盘出逃 / 平盘」分层，供收盘后复盘 + 次日开盘铺垫
+    4. 尾盘占比 = 最后 30 分钟(14:30–15:00)成交量 / 全天成交量，捕捉尾盘量能异常集中
+    5. 输出「尾盘抢筹拉升 / 砸盘出逃 / 平盘」分层，供收盘后复盘 + 次日开盘铺垫
 
 本脚本只做「取数 + 排名」，尾盘资金方向的最终结论由 AI 依据 SKILL.md 框架生成。
 
@@ -182,6 +183,16 @@ def _analyze(code: str, market: str) -> dict:
     drift = (c1500 - c1456) / c1456 * 100 if c1456 else None
     day_pct = (c1500 - prev_close) / prev_close * 100 if prev_close else None
 
+    # 尾盘量能：最后 30 分钟（14:30–15:00，含收盘竞价）成交量 / 全天成交量
+    vol_tail30 = 0.0
+    day_vol = 0.0
+    for b in day_bars:
+        v = b.volume or 0.0
+        day_vol += v
+        if b.date[11:16] >= "14:30":
+            vol_tail30 += v
+    tail_ratio = (vol_tail30 / day_vol * 100) if day_vol > 0 else None
+
     out.update({
         "ok": True,
         "date": last_day,
@@ -191,6 +202,9 @@ def _analyze(code: str, market: str) -> dict:
         "prev_close": prev_close,
         "drift": drift,
         "day_pct": day_pct,
+        "vol_tail30": vol_tail30,
+        "day_vol": day_vol,
+        "tail_ratio": tail_ratio,
     })
     return out
 
@@ -204,16 +218,17 @@ def _print_rows(rows: list[dict], limit: int, name_map: dict[str, str]):
         print("  ⚠️ 无有效尾盘数据（未收盘 / 无分钟 K）")
         return
 
-    header = (f"  {'代码':<8}{'名称':<10}{'类型':<5}{'尾盘漂移':>9}"
+    header = (f"  {'代码':<8}{'名称':<10}{'类型':<5}{'尾盘漂移':>9}{'尾盘占比':>9}"
               f"{'14:56价':>9}{'收盘价':>9}{'竞价量(手)':>10}{'当日涨跌':>9}")
     print(header)
-    print("  " + "-" * 86)
+    print("  " + "-" * 96)
     for r in rows[:limit]:
         name = name_map.get(r["code"]) or r.get("name") or ""
         c1456 = f"{r['c1456']:.2f}" if r["c1456"] is not None else "    --"
         c1500 = f"{r['c1500']:.2f}" if r["c1500"] is not None else "    --"
         vol = f"{r['vol1500']:.0f}" if r["vol1500"] is not None else "      --"
-        print(f"  {r['code']:<8}{_short(name):<10}{r['kind']:<5}{_pct(r['drift']):>9}"
+        tail = f"{r['tail_ratio']:.1f}%" if r["tail_ratio"] is not None else "     --"
+        print(f"  {r['code']:<8}{_short(name):<10}{r['kind']:<5}{_pct(r['drift']):>9}{tail:>9}"
               f"{c1456:>9}{c1500:>9}{vol:>10}{_pct(r['day_pct']):>9}")
 
     if len(rows) > limit:
@@ -223,6 +238,12 @@ def _print_rows(rows: list[dict], limit: int, name_map: dict[str, str]):
     down = sum(1 for r in rows if r["drift"] is not None and r["drift"] < -0.3)
     flat = len(rows) - up - down
     print(f"  汇总: 尾盘抢筹(>+0.3%) {up} 只 / 平盘 {flat} 只 / 尾盘砸盘(<-0.3%) {down} 只 / 共 {len(rows)} 只")
+
+    anom = [r for r in rows if r.get("tail_ratio") is not None and r["tail_ratio"] >= 20]
+    if anom:
+        anom.sort(key=lambda x: -x["tail_ratio"])
+        names = " ".join(f"{r['code']}({r['tail_ratio']:.1f}%)" for r in anom)
+        print(f"  ⚠ 尾盘异常放量(占比≥20%): {len(anom)} 只 — {names}")
 
 
 def _persist(rows: list[dict], name_map: dict[str, str]) -> None:
@@ -248,6 +269,9 @@ def _persist(rows: list[dict], name_map: dict[str, str]) -> None:
                     "c1500": r.get("c1500"),
                     "vol1500": r.get("vol1500"),
                     "day_pct": r.get("day_pct"),
+                    "tail_ratio": r.get("tail_ratio"),
+                    "vol_tail30": r.get("vol_tail30"),
+                    "day_vol": r.get("day_vol"),
                 }
                 for r in rows
             },
@@ -310,6 +334,7 @@ def main():
     print("  说明:")
     print("    - 尾盘漂移 = (15:00 收盘竞价价 − 14:56 连续竞价末价) / 14:56 价，近似尾盘 3 分钟资金方向")
     print("    - 竞价量 = 15:00 收盘集合竞价成交量；漂移 + 大量 = 抢筹拉升，漂移 − 大量 = 砸盘出逃")
+    print("    - 尾盘占比 = 最后 30 分钟(14:30–15:00)成交量 / 全天成交量；正常约 8–15%，≥20% 为尾盘异常放量")
     print("    - ETF 有做市商平滑，漂移天然更小，±0.3% 阈值仅供参考，ETF 可放宽到 ±0.15%")
     print("    - 当日涨跌 = 收盘价 vs 昨收（昨收取前一日 15:00 收盘，缺则用当日开盘近似）")
     print("    - 本脚本只做取数排名，『尾盘资金方向 / 次日开盘铺垫』结论由 AI 依据 SKILL.md 框架生成")
