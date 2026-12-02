@@ -5,20 +5,23 @@
     1. 拉短线风向标基准（auction/short-term-benchmark）→ 全市场竞价情绪 tags（龙头/补涨/退潮…）
     2. 拉自选/持仓/指定板块的个股竞价快照（auction/snapshot, final）→ 竞价涨跌/量比/换手/未匹配量
     3. 按竞价涨跌幅降序排名，输出「高开强势 / 低开弱势」分层，供早盘 9:15–9:25 决策
+    4. ETF 无竞价快照（同花顺 auction 接口仅 A 股），另走实时行情「开盘价 open vs 昨收」近似开盘强弱
 
 本脚本只做「取数 + 排名」，竞价强弱 / 情绪周期的最终结论由 AI 依据 SKILL.md 框架生成。
 
 用法:
-    py .claude/skills/auction/scan_auction.py                       # 默认扫自选+持仓 A 股
-    py .claude/skills/auction/scan_auction.py 半导体                 # 扫指定板块/行业成分股
+    py .claude/skills/auction/scan_auction.py                       # 默认扫自选+持仓（A 股 + ETF）
+    py .claude/skills/auction/scan_auction.py 半导体                 # 扫指定板块/行业成分股（A 股）
     py .claude/skills/auction/scan_auction.py 600519,000333,300750  # 扫指定代码列表
+    py .claude/skills/auction/scan_auction.py 510300,588200         # 扫指定 ETF 代码列表
 
 参数:
-    目标   可选。默认=watchlist.csv+holdings.csv 里的 A 股；也可给板块/行业名或逗号分隔代码
+    目标   可选。默认=watchlist.csv+holdings.csv 里的 A 股 + ETF；也可给板块/行业名或逗号分隔代码
     数量   可选。输出候选数上限（默认 30）
 
 数据源: 同花顺官方金融数据（HITHINK_FINANCE_API_KEY，无 key 直接报错）。不依赖 MX_APIKEY。
 注意: 竞价快照只支持 .SH/.SZ/.BJ 的 A 股，指数/基金/ETF 不支持；非竞价时段返回未就绪/停牌。
+      ETF 另走新浪+腾讯实时行情 open 近似开盘涨跌（9:25 前 open 为虚拟撮合价、9:25 后为定盘价）。
 """
 import csv
 import json
@@ -82,6 +85,15 @@ def _is_ashare(code: str) -> bool:
         return len(c) == 6 and c.startswith(("60", "68", "00", "30"))
 
 
+_ETF_PREFIXES = ("51", "56", "58", "15", "16", "18")
+
+
+def _is_etf(code: str) -> bool:
+    """场内 ETF/LOF 号段（竞价快照不支持，另走实时行情 open 近似）。"""
+    c = str(code).strip()
+    return len(c) == 6 and c.startswith(_ETF_PREFIXES)
+
+
 def _read_csv_codes(filename: str) -> list[tuple[str, str]]:
     """读 CSV 的 name/code 列，返回 [(code, name)]（仅 A 股）。"""
     path = _ROOT / filename
@@ -122,6 +134,41 @@ def _resolve_targets(arg: str) -> list[tuple[str, str]]:
         return [(code, info.get("name", "")) for code, info in pool.items() if _is_ashare(code)]
     except Exception:
         return []
+
+
+def _read_csv_etf_codes(filename: str) -> list[tuple[str, str]]:
+    """读 CSV 的 name/code 列，返回 [(code, name)]（仅场内 ETF/LOF）。"""
+    path = _ROOT / filename
+    if not path.exists():
+        return []
+    out = []
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                code = str(row.get("code", "")).strip().zfill(6)
+                name = str(row.get("name", "")).strip()
+                if _is_etf(code):
+                    out.append((code, name))
+    except Exception:
+        pass
+    return out
+
+
+def _default_etf_targets() -> list[tuple[str, str]]:
+    """默认 ETF 目标 = holdings.csv + watchlist.csv 里的 ETF/LOF（去重，持仓优先）。"""
+    seen = {}
+    for code, name in _read_csv_etf_codes("holdings.csv") + _read_csv_etf_codes("watchlist.csv"):
+        seen.setdefault(code, name)
+    return list(seen.items())
+
+
+def _resolve_etf_targets(arg: str) -> list[tuple[str, str]]:
+    """解析 ETF 目标：代码列表（含 ETF 号段）或空=默认自选。板块/行业名不产出 ETF。"""
+    if not arg:
+        return _default_etf_targets()
+    if all(re.fullmatch(r"\d{6}", t.strip()) for t in arg.split(",")):
+        return [(t.strip().zfill(6), "") for t in arg.split(",") if _is_etf(t.strip())]
+    return []
 
 
 def _print_benchmark():
@@ -211,6 +258,73 @@ def _print_snapshot(targets: list[tuple[str, str]], limit: int):
     return rows
 
 
+def _fetch_etf_quotes(targets: list[tuple[str, str]]) -> list[dict]:
+    """拉 ETF 实时行情（新浪+腾讯量比换手），算开盘涨跌 = (open - prev_close)/prev_close。
+
+    ETF 无竞价快照，开盘价 open 即集合竞价定出的开盘价（9:25 前为虚拟撮合价）。
+    返回 [{"code","name","open","open_pct","price","pct","vol_ratio","turnover"}]，按开盘涨跌降序。
+    """
+    if not targets:
+        return []
+    try:
+        from app.data_fetcher import fetch_quotes
+        from app.helpers import _detect_market
+        from app.models import WatchItem
+        items = [WatchItem(name=name, code=code, market=_detect_market(code), type="ETF")
+                 for code, name in targets]
+        quotes = fetch_quotes(items)
+    except Exception:
+        return []
+    rows = []
+    for q in quotes:
+        if q.open is None or q.pre_close is None or q.pre_close == 0:
+            continue
+        open_pct = (q.open - q.pre_close) / q.pre_close * 100
+        rows.append({
+            "code": q.code,
+            "name": q.name,
+            "open": q.open,
+            "open_pct": open_pct,
+            "price": q.price,
+            "pct": q.change_pct,
+            "vol_ratio": q.volume_ratio,
+            "turnover": q.turnover_rate,
+        })
+    rows.sort(key=lambda x: -(x["open_pct"] if x["open_pct"] is not None else -1e9))
+    return rows
+
+
+def _print_etf_open(targets: list[tuple[str, str]], limit: int) -> list[dict]:
+    """【5. ETF 开盘强弱】ETF 无竞价快照，用实时行情 open vs 昨收近似开盘涨跌。"""
+    print()
+    print("=" * 76)
+    print("【5. ETF 开盘强弱（开盘价定盘 · 无竞价快照，open vs 昨收近似）】")
+    print("=" * 76)
+    rows = _fetch_etf_quotes(targets)
+    if not rows:
+        print("  ⚠️ 无 ETF 目标或行情未就绪（9:25 前 open 为虚拟撮合价，9:25 后为定盘价）")
+        return rows
+
+    header = (f"  {'代码':<8}{'名称':<10}{'开盘价':>8}{'开盘涨跌':>9}"
+              f"{'现价':>8}{'涨跌幅':>8}{'量比':>7}{'换手':>7}")
+    print(header)
+    print("  " + "-" * 72)
+    for r in rows[:limit]:
+        op = f"{r['open']:.3f}" if r["open"] is not None else "     --"
+        pr = f"{r['price']:.3f}" if r["price"] is not None else "     --"
+        vr = f"{r['vol_ratio']:.2f}" if r["vol_ratio"] is not None else "    --"
+        tr = _pct(r["turnover"], signed=False)
+        print(f"  {r['code']:<8}{_short(r['name']):<10}{op:>8}{_pct(r['open_pct']):>9}"
+              f"{pr:>8}{_pct(r['pct']):>8}{vr:>7}{tr:>7}")
+
+    if len(rows) > limit:
+        print(f"  ... 省略 {len(rows) - limit} 只 ...")
+    high = sum(1 for r in rows if r["open_pct"] is not None and r["open_pct"] > 0.5)
+    low = sum(1 for r in rows if r["open_pct"] is not None and r["open_pct"] < -0.5)
+    print(f"  汇总: 开盘 >+0.5% 高开 {high} 只 / <-0.5% 低开 {low} 只 / 共 {len(rows)} 只")
+    return rows
+
+
 def _load_close_drift() -> tuple[str, dict[str, dict]]:
     """读收盘后落盘的 state/close_drift_latest.json → (trade_date, {code: row})。"""
     path = _ROOT / "state" / "close_drift_latest.json"
@@ -243,16 +357,17 @@ def _prev_trade_day() -> str:
     return d.strftime("%Y-%m-%d")
 
 
-def _print_combo(rows: list[dict], cd_map: dict[str, dict], cd_trade_date: str,
+def _print_combo(open_rows: list[dict], cd_map: dict[str, dict], cd_trade_date: str,
                  prev_day: str, limit: int) -> None:
-    """【3. 昨尾盘 → 今竞价 组合】跨日连续性：昨尾盘资金方向 vs 今竞价高/低开。
+    """【3. 昨尾盘 → 今竞价/今开盘 组合】跨日连续性：昨尾盘资金方向 vs 今竞价高/低开。
 
-    昨尾盘取 close-drift 的 drift（±0.3% 抢/砸），今竞价取 auction 的 pct（±0.5% 高/低开）。
-    仅 A 股个股两者兼具（ETF 无竞价数据，被排除）。
+    昨尾盘取 close-drift 的 drift（个股 ±0.3% / ETF ±0.15% 抢/砸），
+    今竞价/开盘取 pct（个股 ±0.5% / ETF ±0.3% 高/低开）。
+    个股用竞价 pct、ETF 用开盘涨跌 open_pct（ETF 做市商平滑，阈值收紧）。
     """
     print()
     print("=" * 76)
-    print("【3. 昨尾盘 → 今竞价 组合（跨日连续性 · 需先收盘后跑 close-drift 落盘）】")
+    print("【3. 昨尾盘 → 今竞价/今开盘 组合（跨日连续性 · 需先收盘后跑 close-drift 落盘）】")
     print("=" * 76)
     if not cd_map:
         print("  ⚠️ 无昨尾盘缓存（state/close_drift_latest.json）。先收盘后跑 close-drift，次日竞价才有本段。")
@@ -263,22 +378,26 @@ def _print_combo(rows: list[dict], cd_map: dict[str, dict], cd_trade_date: str,
         print(f"  昨尾盘交易日: {cd_trade_date}")
 
     combos = []
-    for r in rows:
+    for r in open_rows:
         code = r["code"]
         cd = cd_map.get(code)
         if not cd or cd.get("drift") is None or r.get("pct") is None:
             continue
         drift = cd["drift"]
         pct = r["pct"]
-        if drift > 0.3:
+        # ETF 做市商平滑，漂移/开盘波动天然更小 → 阈值收紧
+        is_etf = r.get("kind") == "ETF"
+        drift_hi, drift_lo = (0.15, -0.15) if is_etf else (0.3, -0.3)
+        open_hi, open_lo = (0.3, -0.3) if is_etf else (0.5, -0.5)
+        if drift > drift_hi:
             d = "抢筹"
-        elif drift < -0.3:
+        elif drift < drift_lo:
             d = "砸盘"
         else:
             d = "平盘"
-        if pct > 0.5:
+        if pct > open_hi:
             o = "高开"
-        elif pct < -0.5:
+        elif pct < open_lo:
             o = "低开"
         else:
             o = "平开"
@@ -295,6 +414,7 @@ def _print_combo(rows: list[dict], cd_map: dict[str, dict], cd_trade_date: str,
         combos.append({
             "code": code,
             "name": r.get("name") or cd.get("name") or "",
+            "kind": r.get("kind", "个股"),
             "yday_drift": drift,
             "yday_day_pct": cd.get("day_pct"),
             "pct": pct,
@@ -302,12 +422,12 @@ def _print_combo(rows: list[dict], cd_map: dict[str, dict], cd_trade_date: str,
         })
 
     if not combos:
-        print("  ⚠️ 竞价与昨尾盘无共同标的（仅个股两者兼具；ETF 无竞价数据被排除）")
+        print("  ⚠️ 竞价/开盘与昨尾盘无共同标的（需前一日收盘后跑 close-drift 落盘）")
         return
 
     combos.sort(key=lambda x: -(x["pct"] if x["pct"] is not None else -1e9))
 
-    header = (f"  {'代码':<8}{'名称':<10}{'昨尾盘漂移':>10}{'昨当日涨跌':>10}"
+    header = (f"  {'代码':<8}{'名称':<10}{'类型':<5}{'昨尾盘漂移':>10}{'昨当日涨跌':>10}"
               f"{'今竞价涨跌':>10}{'组合解读':<20}")
     print(header)
     print("  " + "-" * 72)
@@ -315,7 +435,7 @@ def _print_combo(rows: list[dict], cd_map: dict[str, dict], cd_trade_date: str,
         drift_s = _pct(c["yday_drift"])
         day_s = _pct(c["yday_day_pct"])
         pct_s = _pct(c["pct"])
-        print(f"  {c['code']:<8}{_short(c['name']):<10}{drift_s:>10}{day_s:>10}"
+        print(f"  {c['code']:<8}{_short(c['name']):<10}{c['kind']:<5}{drift_s:>10}{day_s:>10}"
               f"{pct_s:>10}{c['label']:<20}")
 
     if len(combos) > limit:
@@ -374,18 +494,25 @@ def main():
             target = a
 
     print("=" * 76)
-    print("早盘竞价雷达（个股竞价强弱 + 全市场短线风向标 · 同花顺）")
+    print("早盘竞价雷达（个股竞价强弱 + ETF 开盘强弱 + 全市场短线风向标 · 同花顺）")
     print("=" * 76)
 
     targets = _resolve_targets(target)
-    if target and not targets:
-        print(f"❌ 目标「{target}」解析为空（非 A 股 / 板块无成分 / 需 HITHINK_FINANCE_API_KEY）")
+    etf_targets = _resolve_etf_targets(target)
+    if target and not targets and not etf_targets:
+        print(f"❌ 目标「{target}」解析为空（非 A 股/ETF / 板块无成分 / 需 HITHINK_FINANCE_API_KEY）")
         return 1
 
     _print_benchmark()
     rows = _print_snapshot(targets, limit)
+    etf_rows = _print_etf_open(etf_targets, limit)
+
+    # 【3】组合：个股用竞价 pct，ETF 用开盘涨跌 open_pct（同阈值）
+    open_rows = [dict(r, kind="个股") for r in rows]
+    open_rows += [dict(r, kind="ETF", pct=r["open_pct"]) for r in etf_rows]
+
     cd_trade_date, cd_map = _load_close_drift()
-    _print_combo(rows, cd_map, cd_trade_date, _prev_trade_day(), limit)
+    _print_combo(open_rows, cd_map, cd_trade_date, _prev_trade_day(), limit)
     _print_auction_opportunities(limit)
 
     print()
@@ -393,9 +520,10 @@ def main():
     print("    - 竞价快照只支持 A 股（.SH/.SZ/.BJ），ETF/基金/指数不支持")
     print("    - 竞价涨跌 = 竞价价相对昨收涨跌幅；量比/换手/昨量比反映竞价承接力度")
     print("    - 未匹配量 = 竞价未成交委托量；大额未匹配 + 高开 = 抢筹，低开 = 抛压")
+    print("    - 【5】ETF 无竞价快照，用实时行情 open vs 昨收近似开盘涨跌；9:25 前 open 为虚拟撮合价")
     print("    - 短线风向标 tags 为服务端原标签，未自行推导；非竞价时段数据未就绪/停牌属正常")
     print("    - 本脚本只做取数排名，『竞价强弱 / 情绪周期』结论由 AI 依据 SKILL.md 框架生成")
-    print("    - 【3】昨尾盘→今竞价组合 = 收盘后 close-drift 落盘 + 今竞价拼接；仅 A 股个股两者兼具，ETF 无竞价")
+    print("    - 【3】昨尾盘→今竞价/今开盘组合 = 收盘后 close-drift 落盘 + 今竞价/开盘拼接；个股用竞价、ETF 用开盘")
     return 0
 
 
