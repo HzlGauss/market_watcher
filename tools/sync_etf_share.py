@@ -19,12 +19,14 @@ data/etf_share.duckdb，供 etf_share_local 按「今日 - 昨日份额」算净
     daily [--days 5]    收盘后增量（上交所自愈最近 N 日 + 深交所快照 diff）
     status [代码...]     落盘状态（各 ETF bar 数 + 最新日期 + 最新净申赎）
     net <代码> [--days N] 单只 ETF 近 N 日净申购/净赎回序列
+    confirm [--days 3] [--push]  盘后对账：国家队分时异动 × 份额净申赎
 
 用法:
     py tools/sync_etf_share.py full
     py tools/sync_etf_share.py daily
     py tools/sync_etf_share.py status
     py tools/sync_etf_share.py net 510300 --days 20
+    py tools/sync_etf_share.py confirm --push
 
 数据源: akshare fund_etf_scale_sse（上交所）+ fund.szse.cn（深交所快照），免费无需 key。
 库文件默认 data/etf_share.duckdb（环境变量 ETF_SHARE_DB_PATH 可覆盖）。
@@ -359,6 +361,10 @@ def main() -> int:
     p_net.add_argument("code", help="ETF 代码")
     p_net.add_argument("--days", type=int, default=20, help="序列天数（默认 20）")
 
+    p_confirm = sub.add_parser("confirm", help="盘后对账：国家队分时异动 × 份额净申赎")
+    p_confirm.add_argument("--days", type=int, default=3, help="回溯事件天数（默认 3）")
+    p_confirm.add_argument("--push", action="store_true", help="结果推送到微信")
+
     args = parser.parse_args()
     if args.cmd in (None, "full"):
         n = _sync(getattr(args, "days", 250))
@@ -372,6 +378,9 @@ def main() -> int:
         _status(args.codes)
     elif args.cmd == "net":
         _net(args.code, args.days)
+    elif args.cmd == "confirm":
+        from app.national_team import confirm_share_events
+        print(confirm_share_events(days=args.days, push=args.push))
     return 0
 
 

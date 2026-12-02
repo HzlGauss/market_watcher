@@ -469,6 +469,24 @@ class Config:
         value = self._raw.get("加减仓监控", {}).get("扫描间隔秒", 300)
         return max(30, safe_int(value, 300))
 
+    # ---- 国家队监控 ----
+
+    @property
+    def national_team_enabled(self) -> bool:
+        """是否启用国家队/大资金宽基ETF放量异动监控"""
+        return self._raw.get("国家队监控", {}).get("启用", False)
+
+    @property
+    def national_team_push_enabled(self) -> bool:
+        """是否启用国家队异动微信推送"""
+        return self._raw.get("国家队监控", {}).get("推送微信", False)
+
+    @property
+    def national_team_interval(self) -> int:
+        """国家队监控扫描间隔（秒），默认 300（对齐 5 分钟 bar）"""
+        value = self._raw.get("国家队监控", {}).get("扫描间隔秒", 300)
+        return max(60, safe_int(value, 300))
+
     # ---- 智能选股 ----
 
     @property

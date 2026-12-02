@@ -25,6 +25,7 @@ from app.helpers import is_trading_time
 from app.data_pool import SharedDataPool
 from app.data_fetcher_thread import DataFetcherThread
 from app.t0_monitor import T0MonitorThread
+from app.national_team import NationalTeamMonitorThread
 from app.models import WatchItem
 
 # Path definitions
@@ -903,6 +904,15 @@ def _run_monitoring_loop(config: Config, north_fetcher: NorthFlowFetcher) -> Non
                                     position_interval=getattr(config, 'position_interval', 300))
         t0_thread.start()
 
+    # Start national-team ETF surveillance thread if enabled
+    nt_thread = None
+    if getattr(config, 'national_team_enabled', False):
+        nt_thread = NationalTeamMonitorThread(
+            interval=getattr(config, 'national_team_interval', 300),
+            enable_push=getattr(config, 'national_team_push_enabled', False),
+            sessions=config.sessions)
+        nt_thread.start()
+
     # Start background cache for fund flow / volume ratio / turnover rate
     from app.data_fetcher import BackgroundDataCache
     bg_cache = BackgroundDataCache(monitor_items, refresh_interval=60)
@@ -952,6 +962,8 @@ def _run_monitoring_loop(config: Config, north_fetcher: NorthFlowFetcher) -> Non
         # Stop threads
         if t0_thread:
             t0_thread.stop()
+        if nt_thread:
+            nt_thread.stop()
         fetcher_thread.stop()
         if bg_cache:
             bg_cache.stop()
