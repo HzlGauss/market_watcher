@@ -1453,11 +1453,11 @@ def fetch_holdings_events(config, items, max_holdings: Optional[int] = None) -> 
 
 
 def fetch_etf_fund_flow(config, items) -> dict:
-    """盯盘/报告用：查询 ETF 资金流（主力净流入 + 净申购额，申赎口径）
+    """盯盘/报告用：查询 ETF 资金流（主力净流入 + 净申赎，申赎口径）
 
-    妙想对 ETF 额外返回「净申购额估算值」（申赎口径），这是东财 fflow 接口给不了、
-    且更贴合 ETF 真实资金进出的指标。本函数从传入的标的列表里过滤出 ETF，
-    并发查询每只 ETF 的最新主力净流入与净申购额。
+    主力净流入走妙想（二级市场交易口径）；净申赎走本地 data/etf_share.duckdb
+    （交易所日频份额变化，权威口径，沪市精确/深市快照 T+1）。妙想「净申购额
+    估算值」量级失真（实测差 4 个数量级），一律弃用。
 
     Args:
         config: 配置对象
@@ -1465,6 +1465,7 @@ def fetch_etf_fund_flow(config, items) -> dict:
 
     Returns:
         {code: {"name": str, "main_net": float|None, "net_subscribe": float|None}}
+        net_subscribe 单位=份（>0 净申购 / <0 净赎回），本地无数据则 None。
         失败/无 ETF/无数据返回空 dict
     """
     if not config.mx_apikeys:
@@ -1490,35 +1491,28 @@ def fetch_etf_fund_flow(config, items) -> dict:
 
     client = get_mx_client(config)
 
-    def _query_one(name: str, code: str):
+    def _query_main(name: str, code: str):
+        """妙想只取主力净流入（二级市场口径）；净申赎改走本地权威份额，估算值弃用。"""
         try:
-            tables = client.query_structured(f"{name} {code} 主力资金净流入 净申购额")
+            tables = client.query_structured(f"{name} {code} 主力资金净流入")
             main_net = None
-            net_subscribe = None
             for t in tables:
                 cols = t.get("columns") or []
-                # 字段名不统一：沪深300ETF 用「区间主力净流入资金」，半导体ETF 用「主力净流入资金」，
-                # 净申购额列名「区间净申购额估算值(区间净流入额)」含「净申购」。按子串匹配，取最新一行。
+                # 字段名不统一：沪深300ETF 用「区间主力净流入资金」，半导体ETF 用「主力净流入资金」
                 main_col = next((c for c in cols if "主力净流入" in c), None)
-                sub_col = next((c for c in cols if "净申购" in c or "申赎" in c), None)
                 rows = t.get("rows") or []
                 if not rows:
                     continue
-                row = rows[0]  # 最新交易日/区间在前
                 if main_col and main_net is None:
-                    main_net = MXClient._parse_amount(row.get(main_col))
-                if sub_col and net_subscribe is None:
-                    net_subscribe = MXClient._parse_amount(row.get(sub_col))
-            if main_net is None and net_subscribe is None:
-                return None
-            return (code, {"name": name, "main_net": main_net, "net_subscribe": net_subscribe})
+                    main_net = MXClient._parse_amount(rows[0].get(main_col))
+            return (code, {"name": name, "main_net": main_net, "net_subscribe": None})
         except Exception as e:
             log.debug(f"ETF资金流查询失败 {name}: {e}")
             return None
 
     results: dict[str, dict] = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(_query_one, n, c) for n, c in etfs]
+        futures = [pool.submit(_query_main, n, c) for n, c in etfs]
         for fut in futures:
             try:
                 r = fut.result(timeout=30)
@@ -1526,6 +1520,25 @@ def fetch_etf_fund_flow(config, items) -> dict:
                     results[r[0]] = r[1]
             except Exception:
                 pass
+
+    # 净申赎：本地交易所日频份额（权威，免费），替代妙想「净申购额估算值」（差 4 个数量级）
+    try:
+        from app import etf_share_local
+    except Exception:
+        etf_share_local = None
+    for code, info in list(results.items()):
+        sub = None
+        if etf_share_local is not None:
+            try:
+                ns = etf_share_local.net_subscribe(code, days=5)
+                if ns:
+                    _td, _prev, _shares, delta = ns[-1]
+                    sub = delta
+            except Exception:
+                sub = None
+        info["net_subscribe"] = sub
+        if info["main_net"] is None and sub is None:
+            del results[code]
     return results
 
 

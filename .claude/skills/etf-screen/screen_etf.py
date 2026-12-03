@@ -3,7 +3,8 @@
 
 借鉴「AI量化+ETF」研报的三信号择时思想，落地成可复用的 ETF 筛选 skill：
   - 免费层（akshare + 东财，无需 key）：全市场清单 + 流动性/规模硬门槛 + 动量趋势打分
-  - key 层（妙想 MX_APIKEY，仅对 top 候选）：跟踪指数估值分位 + 净申购额（申赎口径）
+  - 净申赎层（本地 data/etf_share.duckdb，交易所日频份额，免费）：申赎口径净申购/净赎回
+  - key 层（妙想 MX_APIKEY，仅对 top 候选）：跟踪指数估值分位
 
 用法:
     py screen_etf.py [类型|关键词] [输出数量]
@@ -20,7 +21,7 @@
     py screen_etf.py 债券 8           # 只筛债券类
 
 输出: 按综合分降序的候选表。综合分 = 动量趋势(0~40) + 估值分位(0~30) + 资金流份额(0~30)。
-      无 MX_APIKEY 时只出免费层（动量排序），估值/资金流列标注「待补」。
+      无 MX_APIKEY 时只缺估值分位（待补），动量/净申赎/主力净占不受影响。
 """
 import sys
 import time
@@ -245,7 +246,7 @@ def _score_momentum(klines):
 
 
 # ============================================================
-# key 层：估值分位 + 净申购额（妙想）
+# 估值分位（妙想）+ 净申赎（本地权威份额，免费）
 # ============================================================
 
 def _load_mx():
@@ -317,45 +318,33 @@ def _score_valuation(pct):
     return 0
 
 
-def _fetch_net_subscribe(mx, candidates):
-    """并发查 top 候选的净申购额（申赎口径，妙想）→ {code: net_subscribe}"""
-    from concurrent.futures import ThreadPoolExecutor
-    from app.miaoxiang import MXClient
+def _fetch_local_net_subscribe(code):
+    """本地权威份额变化（交易所日频口径，data/etf_share.duckdb）。
 
-    def _query_one(c):
-        try:
-            tables = mx.query_structured(
-                f"{c['name']} {c['code']} 主力资金净流入 净申购额"
-            )
-            for t in tables:
-                cols = t.get("columns") or []
-                rows = t.get("rows") or []
-                sub_col = next((x for x in cols if "净申购" in x or "申赎" in x), None)
-                if not sub_col or not rows:
-                    continue
-                # 今日行净申购额常为「-」，逐行找第一个有效值（往前取最近交易日）
-                for row in rows:
-                    v = MXClient._parse_amount(row.get(sub_col))
-                    if v is not None:
-                        return c["code"], v
-            return c["code"], None
-        except Exception:
-            return c["code"], None
+    返回 (delta, ratio, stat_date)：
+      - delta: 最新已披露交易日净申赎份额（份），>0 净申购 / <0 净赎回；无数据 None
+      - ratio: delta / 当日总份额（净申购比例，供打分）；无数据 None
+      - stat_date: 数据日 YYYYMMDD；无数据 None
 
-    result = {}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(_query_one, c) for c in candidates]
-        for fut in futures:
-            try:
-                code, v = fut.result(timeout=30)
-                result[code] = v
-            except Exception:
-                pass
-    return result
+    比妙想「净申购额估算值」可靠（实测差 4 个数量级），且免费、不依赖 MX_APIKEY。
+    沪市逐日精确、深市快照 T+1；本地库未同步该代码时返回 (None, None, None)。
+    """
+    try:
+        from app import etf_share_local
+    except Exception:
+        return None, None, None
+    ns = etf_share_local.net_subscribe(code, days=5)
+    if not ns:
+        return None, None, None
+    td, _prev, shares, delta = ns[-1]
+    if delta is None or not shares:
+        return None, None, td
+    ratio = (delta / shares) if shares > 0 else None
+    return delta, ratio, td
 
 
-def _score_fundflow(main_pct, net_subscribe, mktcap):
-    """资金流+份额 0~30：主力净占比（免费 0~10）+ 净申购额（妙想 0~20）"""
+def _score_fundflow(main_pct, sub_ratio):
+    """资金流+份额 0~30：主力净占比（免费 0~10）+ 净申赎比例（本地权威 0~20）"""
     score = 0
     if main_pct is not None:
         if main_pct > 5:
@@ -364,13 +353,12 @@ def _score_fundflow(main_pct, net_subscribe, mktcap):
             score += 7
         elif main_pct > 0:
             score += 4
-    if net_subscribe is not None and mktcap and mktcap > 0:
-        ratio = net_subscribe / mktcap
-        if ratio > 0.01:
+    if sub_ratio is not None:
+        if sub_ratio > 0.01:
             score += 20
-        elif ratio > 0.003:
+        elif sub_ratio > 0.003:
             score += 14
-        elif ratio > 0:
+        elif sub_ratio > 0:
             score += 8
     return min(score, 30)
 
@@ -468,7 +456,7 @@ def main():
                 "val_pct": None,
                 "val_score": 0,
                 "net_subscribe": None,
-                "ff_score": _score_fundflow(s.get("main_pct"), None, s.get("mktcap")),
+                "ff_score": _score_fundflow(s.get("main_pct"), None),
             })
         if checked % 20 == 0:
             print(f"  已分析 {checked}/{min(MAX_KLINE_FETCH, len(passed))} ...")
@@ -481,23 +469,30 @@ def main():
     candidates.sort(key=lambda x: x["mscore"], reverse=True)
     candidates = candidates[:top]
 
-    # 5. key 层：估值分位 + 净申购额（仅 top 候选，需 MX_APIKEY）
+    # 5. 净申赎（本地权威份额，免费）+ 估值分位（妙想，仅 top 候选）
+    #    净申赎对所有候选从本地 data/etf_share.duckdb 读（交易所日频口径，可靠且免费）；
+    #    估值分位仍走妙想，只对前 key_n 只查以控额度。
+    share_dates = []
+    for c in candidates:
+        delta, ratio, td = _fetch_local_net_subscribe(c["code"])
+        c["net_subscribe"] = delta
+        c["sub_ratio"] = ratio
+        c["share_date"] = td
+        if td:
+            share_dates.append(td)
+        c["ff_score"] = _score_fundflow(c.get("main_pct"), ratio)
+
     mx = _load_mx()
     key_note = ""
     if mx is not None:
         key_n = min(MAX_KEY_QUERY, len(candidates))
-        print(f"  妙想 key 层：对前 {key_n} 只查估值分位 + 净申购额（较慢，请稍候）...\n")
-        sub_map = _fetch_net_subscribe(mx, candidates[:key_n])
+        print(f"  妙想 key 层：对前 {key_n} 只查估值分位（较慢，请稍候）...\n")
         for c in candidates[:key_n]:
             c["val_pct"] = _fetch_valuation_pct(mx, _valuation_index(c["name"]))
             c["val_score"] = _score_valuation(c["val_pct"])
-            c["net_subscribe"] = sub_map.get(c["code"])
-            c["ff_score"] = _score_fundflow(
-                c.get("main_pct"), c["net_subscribe"], c.get("mktcap")
-            )
-        key_note = "（含估值分位 + 净申购额）"
+        key_note = "（估值分位·妙想）"
     else:
-        key_note = "（未配 MX_APIKEY，估值/净申购待补，仅免费层动量+主力净占比）"
+        key_note = "（未配 MX_APIKEY，估值分位待补）"
 
     # 6. 综合分排序
     for c in candidates:
@@ -506,7 +501,7 @@ def main():
 
     # 7. 输出表格
     print()
-    print("代码      名称                    类型  现价     涨跌幅   成交额  规模    跟踪方向     动量  估值   主力净占  净申购   综合")
+    print("代码      名称                    类型  现价     涨跌幅   成交额  规模    跟踪方向     动量  估值   主力净占  净申赎   综合")
     print("-" * 92)
     for c in candidates:
         name = _pad(c["name"], 18)
@@ -527,11 +522,12 @@ def main():
         )
 
     print()
+    share_date_note = f"，数据日 {max(share_dates)}" if share_dates else "，本地未同步(待补)"
     print("说明:")
     print("  - 综合分 = 动量趋势(0~40) + 估值分位(0~30) + 资金流份额(0~30)，满分 100")
     print("  - 动量分：近20日涨幅 + 均线排列 + MACD + RSI 位置，偏「追势」，与 left-side（超跌埋伏）互补")
     print("  - 估值分位：跟踪指数 PE/PB 历史分位（越低分越高），待补=指数名未被识别或无 key")
-    print("  - 主力净占=单日主力净流入占比(免费)；净申购=申赎口径净申购额(妙想)，单位亿元")
+    print(f"  - 主力净占=单日主力净流入占比(免费)；净申赎=交易所日频份额变化(本地 etf_share.duckdb)，单位亿份{share_date_note}")
     print(f"  - 硬门槛：成交额≥1000万 & 规模≥2亿；{key_note}")
     print("  - 仅初筛，确认买点请对单只运行 etf-grid / stock-analysis；不构成投资建议")
     return 0

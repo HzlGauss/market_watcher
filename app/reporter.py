@@ -1374,21 +1374,21 @@ def _format_fund_flow_section(quotes: list[Quote], label: str = "自选标的", 
 
     汇总主力净流入/流出情况，标注重点关注标的。
     包含超大单/大单/中单/小单资金结构。
-    对 ETF 额外展示净申购额（申赎口径，来自妙想 etf_flow_map）。
+    对 ETF 额外展示净申赎（申赎口径，本地交易所日频份额）。
     """
     has_flow = [q for q in quotes if q.main_net_inflow is not None and q.amount and q.amount > 0]
     if not has_flow:
         return "", ""
 
     def _etf_sub_str(q: Quote) -> str:
-        """ETF 净申购额列（非 ETF 或无数据返回 --）"""
+        """ETF 净申赎列（非 ETF 或无数据返回 --）。net_subscribe 单位=份（本地权威份额）。"""
         if etf_flow_map:
             info = etf_flow_map.get(q.code)
             if info and info.get("net_subscribe") is not None:
                 v = info["net_subscribe"]
                 if abs(v) >= 1e8:
-                    return f"{v/1e8:+.2f}亿"
-                return f"{v/1e4:+.0f}万"
+                    return f"{v/1e8:+.2f}亿份"
+                return f"{v/1e4:+.0f}万份"
         return "--"
 
     # 按主力净流入占比排序
@@ -1426,7 +1426,7 @@ def _format_fund_flow_section(quotes: list[Quote], label: str = "自选标的", 
     md_lines.append("")
 
     if has_detail:
-        md_lines.append("| 标的 | 涨跌幅 | 主力净流入 | 占比 | 超大单 | 大单 | 中单 | 散户(小单) | 总体 | 净申购额 | 信号 |")
+        md_lines.append("| 标的 | 涨跌幅 | 主力净流入 | 占比 | 超大单 | 大单 | 中单 | 散户(小单) | 总体 | 净申赎 | 信号 |")
         md_lines.append("|------|--------|-----------|------|--------|------|------|-----------|------|------|------|")
 
         for q, pct in scored[:FUND_FLOW_DISPLAY_LIMIT]:
@@ -1468,7 +1468,7 @@ def _format_fund_flow_section(quotes: list[Quote], label: str = "自选标的", 
             )
     else:
         # 无明细数据时沿用旧格式
-        md_lines.append("| 标的 | 涨跌幅 | 主力净流入 | 占成交额 | 净申购额 | 信号 |")
+        md_lines.append("| 标的 | 涨跌幅 | 主力净流入 | 占成交额 | 净申赎 | 信号 |")
         md_lines.append("|------|--------|-----------|---------|------|------|")
         for q, pct in scored[:FUND_FLOW_DISPLAY_LIMIT]:
             chg = f"{q.change_pct:+.2f}%" if q.change_pct is not None else "--"
