@@ -325,6 +325,135 @@ def _print_etf_open(targets: list[tuple[str, str]], limit: int) -> list[dict]:
     return rows
 
 
+def _fmt_yuan(x) -> str:
+    """金额（元）→ 带符号 亿/万/元。"""
+    if x is None:
+        return "     --"
+    sign = "+" if x >= 0 else "-"
+    a = abs(x)
+    if a >= 1e8:
+        return f"{sign}{a / 1e8:.2f}亿"
+    if a >= 1e4:
+        return f"{sign}{a / 1e4:.0f}万"
+    return f"{sign}{a:.0f}元"
+
+
+def _fmt_shares(x) -> str:
+    """份额（份）→ 带符号 亿份/万份/份。"""
+    if x is None:
+        return "     --"
+    sign = "+" if x >= 0 else "-"
+    a = abs(x)
+    if a >= 1e8:
+        return f"{sign}{a / 1e8:.2f}亿份"
+    if a >= 1e4:
+        return f"{sign}{a / 1e4:.0f}万份"
+    return f"{sign}{a:.0f}份"
+
+
+def _local_flow_last(code: str) -> dict | None:
+    """本地当日资金流最后一条快照（data/fund_flow_intraday.duckdb，东财源为主）。
+
+    返回 {"main": main_net(元), "ts": datetime, "source": str}，未命中返回 None。
+    注意是盯盘线程盘中累计到落库时刻，非全天口径（须 ≥14:45 落库才近全天）。
+    """
+    try:
+        import duckdb
+        con = duckdb.connect(
+            str(_ROOT / "data" / "fund_flow_intraday.duckdb"), read_only=True
+        )
+        try:
+            row = con.execute(
+                "SELECT main_net, ts, source FROM fund_flow_intraday "
+                "WHERE code = ? ORDER BY ts DESC LIMIT 1",
+                [str(code).strip()],
+            ).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+    return {"main": row[0], "ts": row[1], "source": row[2]}
+
+
+def _print_etf_flow(etf_targets: list[tuple[str, str]], prev_day: str, limit: int) -> None:
+    """【6. ETF 申赎/资金流背景】昨净申赎（份额）+ 昨主力净流入（元），本地权威口径。
+
+    净申赎走 data/etf_share.duckdb（沪市逐日精确 + 深市快照 T+1），
+    主力净流入走 data/fund_flow_intraday.duckdb（盯盘线程盘中累计最后一条）。
+    两者均本地零网络，无数据则 --；供 AI 与【5】开盘强弱三层对齐。
+    """
+    print()
+    print("=" * 76)
+    print("【6. ETF 申赎/资金流背景（昨净申赎份额 + 昨主力净流入 · 本地权威口径）】")
+    print("=" * 76)
+    if not etf_targets:
+        print("  ⚠️ 无 ETF 目标")
+        return
+
+    rows = []
+    for code, name in etf_targets:
+        # 净申赎（份额 delta）
+        delta = td = None
+        try:
+            from app import etf_share_local
+            ns = etf_share_local.net_subscribe(code, days=5)
+        except Exception:
+            ns = None
+        if ns:
+            _td, _prev, _shares, _delta = ns[-1]
+            if _delta is not None:
+                delta, td = _delta, _td
+        # 主力净流入（元）
+        fl = _local_flow_last(code)
+        rows.append({
+            "code": code,
+            "name": name,
+            "delta": delta,
+            "td": td,
+            "main": fl["main"] if fl else None,
+            "ts": fl["ts"] if fl else None,
+            "src": fl["source"] if fl else None,
+        })
+
+    # 排序：有净申赎数据的优先，再按净申赎力度降序（机构净申购最多的靠前）
+    rows.sort(key=lambda r: -(r["delta"] if r["delta"] is not None else -1e18))
+
+    header = (f"  {'代码':<8}{'名称':<10}{'昨净申赎(份)':>16}{'申赎日':>8}"
+              f"{'昨主力净流入':>14}{'资金日':>18}")
+    print(header)
+    print("  " + "-" * 72)
+    for r in rows[:limit]:
+        name = _short(r["name"])
+        if r["delta"] is None:
+            sub_s = "            --"
+        else:
+            sub_s = f"{_fmt_shares(r['delta'])} {'净申购' if r['delta'] > 0 else '净赎回'}"
+        td_s = f"{r['td'][4:6]}-{r['td'][6:]}" if r["td"] and len(r["td"]) == 8 else "      --"
+        if r["main"] is None:
+            flow_s = "          --"
+        else:
+            flow_s = f"{_fmt_yuan(r['main'])} {'净流入' if r['main'] > 0 else '净流出'}"
+        if r["ts"] is None:
+            ft_s = "              --"
+        else:
+            ts = r["ts"]
+            ts_date = f"{ts:%Y-%m-%d}" if hasattr(ts, "strftime") else str(ts)[:10]
+            ts_tm = f"{ts:%H:%M}" if hasattr(ts, "strftime") else str(ts)[11:16]
+            stale = "*" if ts_date != prev_day else ""
+            ft_s = f"{ts_date[5:]} {ts_tm}{stale}"
+        print(f"  {r['code']:<8}{name:<10}{sub_s:>16}{td_s:>8}{flow_s:>14}{ft_s:>18}")
+
+    if len(rows) > limit:
+        print(f"  ... 省略 {len(rows) - limit} 只 ...")
+    n_sub = sum(1 for r in rows if r["delta"] is not None)
+    n_flow = sum(1 for r in rows if r["main"] is not None)
+    print(f"  汇总: 有申赎数据 {n_sub} 只 / 有资金流 {n_flow} 只 / 共 {len(rows)} 只")
+    print("  口径: 净申赎=交易所日频份额(沪市逐日精确/深市T+1)；主力净流入=盯盘线程盘中累计最后落库值，")
+    print("        资金日标 * = 早于上一交易日(陈旧/停更)；须 ≥14:45 落库才近全天口径。")
+
+
 def _load_close_drift() -> tuple[str, dict[str, dict]]:
     """读收盘后落盘的 state/close_drift_latest.json → (trade_date, {code: row})。"""
     path = _ROOT / "state" / "close_drift_latest.json"
@@ -506,6 +635,7 @@ def main():
     _print_benchmark()
     rows = _print_snapshot(targets, limit)
     etf_rows = _print_etf_open(etf_targets, limit)
+    _print_etf_flow(etf_targets, _prev_trade_day(), limit)
 
     # 【3】组合：个股用竞价 pct，ETF 用开盘涨跌 open_pct（同阈值）
     open_rows = [dict(r, kind="个股") for r in rows]
