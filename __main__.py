@@ -87,7 +87,8 @@ def _show_menu() -> str:
     print(f"  {Color.CYAN}D{Color.RESET}. Dragon Tiger Deep Analysis (龙虎榜深度分析)")
     print(f"  {Color.CYAN}W{Color.RESET}. Weekly Review (周报·持仓+自选)")
     print(f"  {Color.CYAN}M{Color.RESET}. Miaoxiang AI (东方财富妙想)")
-    print(f"  {Color.CYAN}U{Color.RESET}. Data Sync (日K + 估值 + 持仓ETF日K/份额 本地库更新)")
+    print(f"  {Color.CYAN}U{Color.RESET}. Data Sync (日K + 估值 + 持仓ETF日K 本地库更新)")
+    print(f"  {Color.CYAN}E{Color.RESET}. ETF Share Sync (持仓ETF申赎份额·官方口径·本地库更新)")
     print(f"  {Color.CYAN}F{Color.RESET}. Financial Statements Sync (三张报表落库·财报季后)")
     print(f"  {Color.CYAN}B{Color.RESET}. Blue-Chip / White-Horse Screen (白马蓝筹筛选·本地库)")
     print(f"  {Color.CYAN}0{Color.RESET}. Exit")
@@ -95,10 +96,10 @@ def _show_menu() -> str:
 
     while True:
         try:
-            choice = input(f" Enter option [0-9/D/M/S/W/G/U/F/B]: ").strip().upper()
-            if choice in ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "D", "M", "S", "W", "G", "U", "F", "B"):
+            choice = input(f" Enter option [0-9/D/M/S/W/G/U/E/F/B]: ").strip().upper()
+            if choice in ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "D", "M", "S", "W", "G", "U", "E", "F", "B"):
                 return choice
-            print(f"{Color.YELLOW}  Please enter 0-9, D, M, S, W, G, U, F or B{Color.RESET}")
+            print(f"{Color.YELLOW}  Please enter 0-9, D, M, S, W, G, U, E, F or B{Color.RESET}")
         except (EOFError, KeyboardInterrupt):
             return "0"
 
@@ -1004,11 +1005,13 @@ def _run_data_sync() -> None:
     第三项走 app/regime.py --update：离线重算分层广度 regime（站上MA20占比 → 牛/熊/震荡），
     供盘中买卖门控用（scan_position / left-side / right-side 等热路径只做 JSON 查表）。
     第四项走 tools/sync_etf_kline.py daily：持仓 ETF 日K 落盘（marketdb dump 无 ETF，另建 etf_kline.duckdb）。
-    第五项走 tools/sync_etf_share.py daily：持仓 ETF 份额落盘（官方盘后申赎口径，另建 etf_share.duckdb）。
+
+    ETF 份额（申赎）不在此列——其数据源更新时间与上述 T+1 盘前数据不同（盘后 17:30 后
+    陆续发布、22:00 稳妥），已独立成菜单项 E 单独跑。
     """
     print(f"\n{Color.BOLD}{Color.CYAN}🔄 数据更新（本地行情库）{Color.RESET}")
-    print(f"{Color.DIM}  ① 日K增量同步（补齐到最近交易日）  ② 估值快照累积（PE/PB 历史分位每日积累）  ③ regime 重算（广度牛熊）  ④ 持仓ETF日K落盘  ⑤ 持仓ETF份额落盘（申赎口径）{Color.RESET}")
-    print(f"{Color.DIM}  提示：日K为 T+1 发布，开盘前同步可补齐到上一交易日；估值需每日收盘后累积；ETF份额当晚 17:30 后陆续发布、22:00 稳妥。{Color.RESET}\n")
+    print(f"{Color.DIM}  ① 日K增量同步（补齐到最近交易日）  ② 估值快照累积（PE/PB 历史分位每日积累）  ③ regime 重算（广度牛熊）  ④ 持仓ETF日K落盘{Color.RESET}")
+    print(f"{Color.DIM}  提示：日K为 T+1 发布，开盘前同步可补齐到上一交易日；估值需每日收盘后累积；ETF申赎份额另走菜单 E（官方盘后口径，当晚 17:30 后陆续发布、22:00 稳妥）。{Color.RESET}\n")
     _run_marketdb_steps([
         ("日K 增量同步", ["sync"]),
         ("估值快照累积", ["sync-valuation", "--all"]),
@@ -1027,9 +1030,6 @@ def _run_data_sync() -> None:
 
     # ④ 持仓 ETF 日K 落盘（marketdb dump 无 ETF，另建 data/etf_kline.duckdb）
     _run_etf_kline_sync()
-
-    # ⑤ 持仓 ETF 份额落盘（官方盘后申赎口径，另建 data/etf_share.duckdb）
-    _run_etf_share_sync()
 
 
 def _run_etf_kline_sync() -> None:
@@ -1068,6 +1068,19 @@ def _run_etf_share_sync() -> None:
             print(f"{Color.YELLOW}  ⚠️ 持仓 ETF 份额落盘退出码 {rc}（可能缺 duckdb/akshare 或上交所限流，稍后重试）{Color.RESET}\n")
     except Exception as e:
         print(f"{Color.RED}  ❌ 持仓 ETF 份额落盘失败: {e}{Color.RESET}\n")
+
+
+def _run_etf_share_sync_menu() -> None:
+    """主菜单「ETF 申赎份额同步」：持仓 ETF 份额落盘（官方盘后申赎口径），独立于日K/估值更新。
+
+    独立成项的原因：数据源更新时间不同。日K/估值是 T+1、盘前即可同步；而 ETF 份额（申赎）
+    是交易所盘后披露——上交所逐日精确、当日 17:30 后陆续发布、22:00 稳妥，深交所为快照 T+1
+    推断。故单独设菜单项，收盘后/晚间跑，不随每日盘前数据同步一起走。
+    """
+    print(f"\n{Color.BOLD}{Color.CYAN}📦 ETF 申赎份额同步（官方盘后申赎口径）{Color.RESET}")
+    print(f"{Color.DIM}  数据源：上交所逐日精确 + 深交所快照 T+1；当日份额 17:30 后陆续发布、22:00 稳妥。{Color.RESET}")
+    print(f"{Color.DIM}  与日K/估值（T+1、盘前即可同步）更新时间不同，故独立成项，收盘后/晚间跑。{Color.RESET}\n")
+    _run_etf_share_sync()
 
 
 def _run_financials_sync() -> None:
@@ -1433,6 +1446,8 @@ def main() -> None:
             _run_miaoxiang_menu(config)
         elif choice == "U":
             _run_data_sync()
+        elif choice == "E":
+            _run_etf_share_sync_menu()
         elif choice == "F":
             _run_financials_sync()
         elif choice == "B":
