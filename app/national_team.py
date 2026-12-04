@@ -27,8 +27,6 @@ from typing import Optional
 from .technical import fetch_historical_kline
 from .http_client import serverchan_client
 
-API_BASE = "https://sctapi.ftqq.com"
-
 log = logging.getLogger(__name__)
 
 # 国家队常用宽基 ETF + 跟踪指数：(etf, etf_market, etf_name, idx, idx_market, idx_name)
@@ -140,7 +138,9 @@ def _serverchan_send(title: str, content: str) -> bool:
         return False
     title = title[:TITLE_MAX]
     try:
-        url = f"{API_BASE}/{sendkey}.send"
+        # serverchan_client 已配置 base_url，此处必须用相对路径，否则会拼成
+        # https://sctapi.ftqq.comhttps://... 导致 DNS 解析失败
+        url = f"/{sendkey}.send"
         resp = serverchan_client.post(url, data={"title": title, "desp": content})
         ok = bool(resp and resp.status_code == 200 and resp.json().get("code") == 0)
         if not ok:

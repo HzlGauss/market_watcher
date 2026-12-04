@@ -9,6 +9,7 @@
 注意: 快照是「最新信号缓存」，信号超过 10 分钟未更新会被清理（age_sec 越大越旧）。
 """
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -21,6 +22,15 @@ for _stream in (sys.stdout, sys.stderr):
 
 _ROOT = Path(__file__).resolve().parents[3]
 SNAPSHOT = _ROOT / "state" / "t0_signals.json"
+
+sys.path.insert(0, str(_ROOT))
+try:
+    from app.t0_factors import AXIS_TOTAL, axes_label
+except Exception:  # 旧快照/独立运行兜底
+    AXIS_TOTAL = 7
+
+    def axes_label(_axes):
+        return "—"
 
 _TYPE_LABEL = {"buy": "买入", "sell": "卖出", "none": "无"}
 _BB_SHORT = {"触及上轨": "上轨", "触及下轨": "下轨", "偏强": "偏强", "偏弱": "偏弱", "中性": "中"}
@@ -41,6 +51,21 @@ def _fmt(v, nd=3):
         return f"{float(v):.{nd}f}"
     except (TypeError, ValueError):
         return "--"
+
+
+def _prob_of(s):
+    """条件满足度 %：优先结构化字段，旧快照从 reason 的「(N%满足条件)」兜底解析。"""
+    p = s.get("prob")
+    if p is not None:
+        return int(p)
+    m = re.search(r"\((\d+)%满足条件\)", str(s.get("reason", "")))
+    return int(m.group(1)) if m else None
+
+
+def _res_of(s):
+    """独立维度共振数 / 总维度（旧快照无此字段返回 None）。"""
+    n = s.get("resonance_count")
+    return None if n is None else int(n)
 
 
 def _vol_badge(s):
@@ -95,6 +120,19 @@ def _show_one(snap, code):
             print(f"               {' / '.join(extra)}")
     rr = sig.get("risk_reward", 0)
     print(f"    盈亏比 RR:      {rr:.1f}x" if rr else "    盈亏比 RR:      --")
+    prob = _prob_of(sig)
+    if prob is not None:
+        print(f"    条件满足度:     {prob}%（满足条件数/总条件数，非胜率）")
+    res = _res_of(sig)
+    if res is not None:
+        print(f"    多重共振:       {res}/{AXIS_TOTAL} 维 [{axes_label(sig.get('resonance_axes'))}]")
+    td = sig.get("trend_direction")
+    if td is not None:
+        td_map = {1: "多", -1: "空", 0: "缠绕/数据不足"}
+        print(f"    15min趋势:      {td_map.get(td, td)}"
+              + (f"    5min均线: {sig.get('ma_align')}" if sig.get("ma_align") else ""))
+    if sig.get("conflict"):
+        print("    ⚠️ 多空分歧：买卖条件接近，方向确定性打折")
     reason = sig.get("reason", "")
     if reason:
         print(f"    触发条件: {reason}")
@@ -117,8 +155,9 @@ def _show_all(snap):
         return
     print(f"\n做T信号快照（更新于 {snap.get('updated_at', '')}，共 {len(signals)} 个）\n")
     print(f"  {'代码':<8}{'名称':<10}{'方向':<6}{'现价':>9}{'买挂单':>9}"
-          f"{'卖挂单':>9}{'支撑':>9}{'压力':>9}{'上/下轨':>16}{'布林':>6}{'RR':>6}{'量价背离':>9}{'龄(秒)':>7}")
-    print("  " + "─" * 115)
+          f"{'卖挂单':>9}{'支撑':>9}{'压力':>9}{'上/下轨':>16}{'布林':>6}{'RR':>6}"
+          f"{'满足':>7}{'共振':>8}{'量价背离':>9}{'龄(秒)':>7}")
+    print("  " + "─" * 130)
     for code, s in sorted(signals.items(), key=lambda kv: -kv[1].get("age_sec", 0)):
         t = _TYPE_LABEL.get(s.get("signal_type"), s.get("signal_type"))
         rr = s.get("risk_reward", 0)
@@ -126,10 +165,15 @@ def _show_all(snap):
         bb = _BB_SHORT.get(s.get("bb_signal"), "—")
         bb_up, bb_lo = s.get("bb_upper"), s.get("bb_lower")
         band = "--" if bb_up is None and bb_lo is None else f"{_fmt(bb_up)}/{_fmt(bb_lo)}"
+        prob = _prob_of(s)
+        prob_s = f"{prob}%" if prob is not None else "—"
+        res = _res_of(s)
+        res_s = f"{res}/{AXIS_TOTAL}" if res is not None else "—"
         print(f"  {code:<8}{str(s.get('name', ''))[:8]:<10}{t:<6}"
               f"{_fmt(s.get('price')):>9}{_fmt(s.get('buy_price')):>9}"
               f"{_fmt(s.get('sell_price')):>9}{_fmt(s.get('support')):>9}"
-              f"{_fmt(s.get('resistance')):>9}{band:>16}{bb:>6}{rr_s:>6}{_vol_badge(s):>9}{s.get('age_sec', 0):>7}")
+              f"{_fmt(s.get('resistance')):>9}{band:>16}{bb:>6}{rr_s:>6}"
+              f"{prob_s:>7}{res_s:>8}{_vol_badge(s):>9}{s.get('age_sec', 0):>7}")
     print()
 
 

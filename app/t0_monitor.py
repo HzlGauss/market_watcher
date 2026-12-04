@@ -22,8 +22,7 @@ from .technical import calc_bollinger_squeeze
 from .technical import fetch_historical_kline
 from .http_client import serverchan_client
 from .regime import gate_position
-
-API_BASE = "https://sctapi.ftqq.com"
+from .t0_factors import classify_axes, resonance_count as _resonance_count
 
 
 log = logging.getLogger(__name__)
@@ -43,7 +42,13 @@ class T0Signal:
                  bb_lower: float = 0.0, bb_width: Optional[float] = None,
                  bb_signal: str = "", bb_squeeze: bool = False,
                  bb_squeeze_note: str = "",
-                 vol_stagflation_count: int = 0, vol_absorption_count: int = 0):
+                 vol_stagflation_count: int = 0, vol_absorption_count: int = 0,
+                 prob: int = 0, buy_count: int = 0, sell_count: int = 0,
+                 space_pct: float = 0.0, trend_direction: int = 0,
+                 ma_align: str = "", sup_confluence: int = 0,
+                 res_confluence: int = 0, conflict: bool = False,
+                 resonance_count: int = 0,
+                 resonance_axes: Optional[dict] = None):
         self.code = code
         self.name = name
         self.signal_type = signal_type
@@ -64,6 +69,18 @@ class T0Signal:
         self.bb_squeeze_note = bb_squeeze_note
         self.vol_stagflation_count = vol_stagflation_count    # 今日分时放量滞涨 bar 数
         self.vol_absorption_count = vol_absorption_count      # 今日分时放量止跌 bar 数
+        # 信号因子（落库/回测用；不是胜率）
+        self.prob = prob                    # 条件满足度 %（满足条件数/总条件数）
+        self.buy_count = buy_count          # 买入侧满足条件数
+        self.sell_count = sell_count        # 卖出侧满足条件数
+        self.space_pct = space_pct          # 信号方向的目标空间 %
+        self.trend_direction = trend_direction  # 15min 趋势 +1/-1/0
+        self.ma_align = ma_align            # 5min 均线排列
+        self.sup_confluence = sup_confluence    # 支撑共振重数
+        self.res_confluence = res_confluence    # 压力共振重数
+        self.conflict = conflict            # 是否多空分歧
+        self.resonance_count = resonance_count  # 独立维度共振数
+        self.resonance_axes = resonance_axes or {}
         self.timestamp = time.time()
 
     @property
@@ -684,6 +701,8 @@ class T0MonitorThread(threading.Thread):
         self._running = False
         self._last_signals: Dict[str, T0Signal] = {}
         self._last_signal_time: Dict[str, float] = {}   # 信号冷却计时
+        # 信号事件落库节流：{(code, signal_type): last_event_ts}
+        self._last_event_ts: Dict[tuple, float] = {}
         # 5分钟K线缓存：{code: (klines, fetch_time)}
         self._klines_cache: Dict[str, tuple[List[KlineData], float]] = {}
         # 15分钟K线缓存：{code: (klines, fetch_time)}——跨日趋势过滤用
@@ -858,6 +877,17 @@ class T0MonitorThread(threading.Thread):
                     "bb_squeeze_note": sig.bb_squeeze_note,
                     "vol_stagflation_count": sig.vol_stagflation_count,
                     "vol_absorption_count": sig.vol_absorption_count,
+                    "prob": sig.prob,
+                    "buy_count": sig.buy_count,
+                    "sell_count": sig.sell_count,
+                    "space_pct": sig.space_pct,
+                    "trend_direction": sig.trend_direction,
+                    "ma_align": sig.ma_align,
+                    "sup_confluence": sig.sup_confluence,
+                    "res_confluence": sig.res_confluence,
+                    "conflict": sig.conflict,
+                    "resonance_count": sig.resonance_count,
+                    "resonance_axes": sig.resonance_axes,
                     "time": datetime.fromtimestamp(sig.timestamp).strftime("%H:%M:%S"),
                     "age_sec": int(time.time() - sig.timestamp),
                 }
@@ -865,6 +895,59 @@ class T0MonitorThread(threading.Thread):
                 json.dump(snap, f, ensure_ascii=False, indent=2)
         except Exception as e:
             log.warning(f"写做T信号快照失败: {e}")
+
+    def _log_signal_event(self, sig: T0Signal):
+        """把新触发的做T信号追加到 state/t0_signal_events.jsonl。
+
+        仅用于事后回测校准因子（不做实时评分）。同一方向 300 秒内只记一次，
+        避免信号持续存在时每轮扫描都刷一条高度相关的样本。
+        """
+        try:
+            key = (sig.code, sig.signal_type)
+            now = time.time()
+            if now - self._last_event_ts.get(key, 0) < 300:
+                return
+            self._last_event_ts[key] = now
+
+            state_dir = Path(__file__).resolve().parent.parent / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            dt = datetime.fromtimestamp(sig.timestamp)
+            rec = {
+                "event_ts": round(sig.timestamp, 3),
+                "date": dt.strftime("%Y-%m-%d"),
+                "time": dt.strftime("%H:%M:%S"),
+                "code": sig.code,
+                "name": sig.name,
+                "signal_type": sig.signal_type,
+                "price": round(sig.price, 4),
+                "buy_price": round(sig.buy_price, 4),
+                "sell_price": round(sig.sell_price, 4),
+                "support": round(sig.support, 4),
+                "resistance": round(sig.resistance, 4),
+                "risk_reward": sig.risk_reward,
+                "space_pct": sig.space_pct,
+                "prob": sig.prob,
+                "buy_count": sig.buy_count,
+                "sell_count": sig.sell_count,
+                "trend_direction": sig.trend_direction,
+                "ma_align": sig.ma_align,
+                "sup_confluence": sig.sup_confluence,
+                "res_confluence": sig.res_confluence,
+                "conflict": sig.conflict,
+                "resonance_count": sig.resonance_count,
+                "resonance_axes": sig.resonance_axes,
+                "bb_signal": sig.bb_signal,
+                "bb_width": sig.bb_width,
+                "bb_squeeze": sig.bb_squeeze,
+                "vol_stagflation_count": sig.vol_stagflation_count,
+                "vol_absorption_count": sig.vol_absorption_count,
+                "reasons": sig.reason,
+                "factor_version": 1,
+            }
+            with open(state_dir / "t0_signal_events.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception as e:
+            log.warning(f"写做T信号事件失败: {e}")
 
     def _evaluate_signal(self, item: WatchItem, quote: Quote,
                          t0_klines: List[KlineData]) -> Optional[T0Signal]:
@@ -1020,8 +1103,17 @@ class T0MonitorThread(threading.Thread):
         last_ts = self._last_signal_time.get(item.code, 0)
         in_cooldown = last_sig is not None and (now_ts - last_ts) < COOLDOWN_SEC
 
-        def _mk_signal(sig_type: str, reason: str, rr: float) -> T0Signal:
-            """构造做T信号，附加布林带信息（基于5分钟K线，period=20）"""
+        def _mk_signal(sig_type: str, reason: str, rr: float,
+                       reasons_list: List[str], conflict: bool = False) -> T0Signal:
+            """构造做T信号，附加布林带信息与因子（供落库/回测）。"""
+            is_buy = sig_type == T0Signal.SIGNAL_BUY
+            axes = classify_axes(
+                reasons_list, sig_type,
+                trend_direction=trend_direction, ma_align=ma_align,
+                bb_signal=tech.bb_signal or "", bb_squeeze=bb_squeeze,
+                vol_stagflation_count=vol_stag_n,
+                vol_absorption_count=vol_absorption_n,
+            )
             return T0Signal(
                 code=item.code, name=item.name, signal_type=sig_type,
                 reason=reason, price=price, support=sr.support, resistance=sr.resistance,
@@ -1031,6 +1123,14 @@ class T0MonitorThread(threading.Thread):
                 bb_signal=tech.bb_signal or "", bb_squeeze=bb_squeeze,
                 bb_squeeze_note=bb_squeeze_note,
                 vol_stagflation_count=vol_stag_n, vol_absorption_count=vol_absorption_n,
+                prob=buy_prob if is_buy else sell_prob,
+                buy_count=buy_count, sell_count=sell_count,
+                space_pct=upside_pct if is_buy else downside_pct,
+                trend_direction=trend_direction, ma_align=ma_align,
+                sup_confluence=sup_confluence, res_confluence=res_confluence,
+                conflict=conflict,
+                resonance_count=_resonance_count(axes),
+                resonance_axes=axes,
             )
 
         if buy_count > sell_count and buy_reasons:
@@ -1047,7 +1147,8 @@ class T0MonitorThread(threading.Thread):
             if sell_count >= buy_count - 1 and sell_count >= 4:
                 conflict_note = "⚠️多空分歧(买卖条件接近) "
             reason = conflict_note + _build_signal(buy_reasons, T0Signal.SIGNAL_BUY, buy_prob, upside_pct, "上涨", risk_reward)
-            sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward)
+            sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward, buy_reasons,
+                             conflict=bool(conflict_note))
             self._last_signal_time[item.code] = now_ts
             return sig
 
@@ -1062,7 +1163,8 @@ class T0MonitorThread(threading.Thread):
             if buy_count >= sell_count - 1 and buy_count >= 4:
                 conflict_note = "⚠️多空分歧(买卖条件接近) "
             reason = conflict_note + _build_signal(sell_reasons, T0Signal.SIGNAL_SELL, sell_prob, downside_pct, "下跌", sell_risk_reward)
-            sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward)
+            sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward, sell_reasons,
+                             conflict=bool(conflict_note))
             self._last_signal_time[item.code] = now_ts
             return sig
 
@@ -1072,25 +1174,27 @@ class T0MonitorThread(threading.Thread):
             sell_has_divergence = any("背离" in r for r in sell_reasons)
             if buy_has_divergence and not sell_has_divergence and risk_reward >= MIN_RR_BUY and not (in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_SELL):
                 reason = "⚠️多空分歧(背离偏多) " + _build_signal(buy_reasons, T0Signal.SIGNAL_BUY, buy_prob, upside_pct, "上涨", risk_reward)
-                sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward)
+                sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward, buy_reasons,
+                                 conflict=True)
                 self._last_signal_time[item.code] = now_ts
                 return sig
             if sell_has_divergence and not buy_has_divergence and sell_risk_reward >= MIN_RR_SELL and not (in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_BUY):
                 reason = "⚠️多空分歧(背离偏空) " + _build_signal(sell_reasons, T0Signal.SIGNAL_SELL, sell_prob, downside_pct, "下跌", sell_risk_reward)
-                sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward)
+                sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward, sell_reasons,
+                                 conflict=True)
                 self._last_signal_time[item.code] = now_ts
                 return sig
 
         # 仅一侧有信号（也需要 RR 过滤）
         if buy_reasons and risk_reward >= MIN_RR_BUY and not (in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_SELL):
             reason = _build_signal(buy_reasons, T0Signal.SIGNAL_BUY, buy_prob, upside_pct, "上涨", risk_reward)
-            sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward)
+            sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward, buy_reasons)
             self._last_signal_time[item.code] = now_ts
             return sig
 
         if sell_reasons and sell_risk_reward >= MIN_RR_SELL and not (in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_BUY):
             reason = _build_signal(sell_reasons, T0Signal.SIGNAL_SELL, sell_prob, downside_pct, "下跌", sell_risk_reward)
-            sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward)
+            sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward, sell_reasons)
             self._last_signal_time[item.code] = now_ts
             return sig
 
@@ -1245,7 +1349,8 @@ class T0MonitorThread(threading.Thread):
         content = "\n".join(lines)
 
         try:
-            url = f"{API_BASE}/{sendkey}.send"
+            # serverchan_client 已配置 base_url，用相对路径避免重复拼接域名
+            url = f"/{sendkey}.send"
             resp = serverchan_client.post(url, data={"title": title, "desp": content})
             if resp and resp.status_code == 200 and resp.json().get("code") == 0:
                 log.info(f"加减仓信号推送成功: {len(signals)}个信号")
@@ -1649,6 +1754,7 @@ class T0MonitorThread(threading.Thread):
                 continue
             self._last_signals[signal.code] = signal
             new_signals.append(signal)
+            self._log_signal_event(signal)
 
         if not new_signals:
             return
@@ -1791,7 +1897,8 @@ class T0MonitorThread(threading.Thread):
         content = "\n".join(lines)
 
         try:
-            url = f"{API_BASE}/{sendkey}.send"
+            # serverchan_client 已配置 base_url，用相对路径避免重复拼接域名
+            url = f"/{sendkey}.send"
             resp = serverchan_client.post(url, data={"title": title, "desp": content})
 
             if resp and resp.status_code == 200 and resp.json().get("code") == 0:
