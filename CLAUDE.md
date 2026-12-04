@@ -158,6 +158,10 @@ py .claude/skills/t0-query/query_t0.py [代码]
 # Backtest T+0 signal events by factor (做T信号事件因子回测：共振/满足度/RR/趋势分桶胜率；标签持久化，建议每日收盘后跑)
 py .claude/skills/t0-query/backtest_t0_events.py [--horizon 30] [--min-n 3] [--rebuild]
 
+# Intraday top/bottom radar (日内顶/底雷达：顶部L1/L2/L3 + 底部B1/B2/B3/向上空间 + 阈值回测)
+py .claude/skills/intraday-top/scan_intraday_top.py [指数|持仓|代码列表] [--backtest 20]
+py .claude/skills/intraday-top/scan_intraday_top.py 底部 [持仓|代码列表] [--bottom]
+
 # Sector-beta scan (行业景气雷达：牛股密度+板块动量+主力资金流 三信号给行业打分排名，落库长期观测)
 py .claude/skills/sector-beta/scan_sector_beta.py [数量] [--history]
 
@@ -229,6 +233,7 @@ py tools/local_query.py <代码> [名称] [日K天数]
 - **`limit-analysis`** — 涨跌停深度分析：拉最近交易日涨停池/炸板池/跌停池，算涨停梯队（连板高度分层）、炸板率、封单额 TOP、题材归类、跌停池，判断短线情绪周期与主线题材。涨跌停用同花顺/东财精确口径（10%/20%/ST 5%），非 9.9% 近似。用户问「今天多少涨停/跌停」「涨停梯队/连板高度」「炸板率」「谁在涨停、什么题材」「短线情绪怎么样」「空间板是谁」时使用。同花顺主源 + akshare 兜底（无 key 需 `pip install akshare`）。详见 `.claude/skills/limit-analysis/SKILL.md`。
 - **`auction`** — 早盘竞价雷达：拉全市场短线风向标竞价基准 + 自选/持仓/指定板块个股集合竞价快照，算竞价涨跌幅/量比/竞价换手/昨量比/未匹配量，输出「高开强势/低开弱势」分层。用户问「今天竞价怎么样」「早盘竞价强弱」「XX 竞价高开/低开」「竞价能不能追/要不要竞价卖」「竞价情绪怎么样」时使用。仅支持 A 股（自动过滤 ETF/基金），需 `HITHINK_FINANCE_API_KEY`，不依赖 `MX_APIKEY`。详见 `.claude/skills/auction/SKILL.md`。
 - **`close-drift`** — 尾盘资金方向：用腾讯 1 分钟 K 线对比 14:56 连续竞价末价与 15:00 收盘竞价定盘价，算尾盘漂移 + 收盘竞价量，输出「尾盘抢筹拉升/砸盘出逃/平盘」排名，供收盘后复盘与次日开盘铺垫。用户问「尾盘有没有异动」「尾盘资金在抢还是逃」「XX 尾盘拉升/砸盘」「收盘竞价资金动向」「次日会不会高开低走」时使用。覆盖 A 股个股 + 场内 ETF，免费（腾讯分钟 K），不依赖 `MX_APIKEY` / `HITHINK_FINANCE_API_KEY`，需收盘后跑。详见 `.claude/skills/close-drift/SKILL.md`。
+- **`intraday-top`** — 日内顶部/底部雷达：用 5 分钟 K 线识别「冲高后衰竭」的日内相对高点（**L1 预警** 创日内新高却收在区间下沿、**L2 确认** 连续 2 根跌破 VWAP、**L3 加速** 跌破早盘低点）与镜像的「探底回升」底部（**B1 预警** 创日内新低却收在区间上沿、**B2 确认** 连续 2 根站上 VWAP、**B3 启动** 突破早盘高点），底部额外给出**向上空间（到昨收/今开/早盘高点最近压力）/ 止损空间 / 盈亏比**，并区分 B2/B3 的「✅空间充足」与 B1 的「🟡潜在空间充足（待确认）」。**只对高β（创业板/中证1000/科创50、300/688/920、成长主题 ETF）有效；上证50/沪深300/红利/银行只作环境参照。** 已内置 `T0MonitorThread`：60 秒一轮、等级升级或冷却到期才提示，顶部红黄/底部绿色横幅 + `logs/watcher.log` WARNING + Server酱推送 + `state/intraday_top_events.jsonl`/`intraday_bottom_events.jsonl` 等落库；并把大盘/行业代理 ETF 的 L2/L3 作为**背景标签**传导给相关高β持仓（只标注、不单独报警）。用户问「今天的冲高下跌能不能提前发现」「日内高点/底部能不能监测」「XX 是不是冲高回落/探底回升」「现在是不是日内顶/底」「拉升初期向上空间大不大」「日内顶部/底部信号准不准」时使用。免费（新浪/腾讯 5min），不依赖 `MX_APIKEY`。详见 `.claude/skills/intraday-top/SKILL.md`。
 - **`t0-query`** — 做T信号快照查询：读取做T监控线程写入的 `state/t0_signals.json`，输出某标的当前的买/卖挂单价、支撑位、压力位、盈亏比、条件满足度与多重共振维度数，或列出当前所有做T信号。另含信号事件落库（`state/t0_signal_events.jsonl`，新信号触发时追加）与 `backtest_t0_events.py` 因子回测（按共振/满足度/RR/趋势分桶统计前向 15/30/60 分钟胜率；收益标签持久化到 `state/t0_event_outcomes.jsonl`，避免 min5 仅 15 天滚动导致样本丢失，建议每日收盘后跑），用于验证因子有效性后再定评分权重。用户问「XX 现在做T该挂多少钱买/卖」「XX 的支撑压力在哪」「当前有哪些做T信号」「做T信号胜率/因子回测」时使用。纯读 JSON、零依赖零网络，需先启动做T监控（快照由 `T0MonitorThread` 每轮扫描覆盖写）。详见 `.claude/skills/t0-query/SKILL.md`。
 - **`sector-beta`** — 行业景气雷达：用「牛股密度（行业近 250 日翻倍股占比）+ 板块动量（10 日涨跌）+ 主力资金流（10 日净流入）」三信号给全市场行业打分排名，输出主线行业；每次结果落库 `data/sector_beta.duckdb`，`--history` 看持续性/轮动/新晋。用户问「现在主线行业是什么」「哪些行业有大机会/持续性」「行业轮动到哪了」「哪个行业牛股多」时使用。自上而下选行业（行业 beta 是牛股主因）。不依赖 `MX_APIKEY`，需本地 duckdb（miniconda python）。详见 `.claude/skills/sector-beta/SKILL.md`。
 - **`holdings-news`** — 持仓个股消息面扫描（利好/利空）：读 holdings.csv 里的普通 A 股个股（排除 ETF/基金），逐只用妙想拉新闻/公告/研报，再由 DeepSeek 判定净方向（利好/利空/中性）+ 强度 + 关键事件，按「利空→利好→中性、强→弱」排序输出。用户问「我的持仓有没有消息/公告」「持仓哪些有利好/利空」「持仓股最近有什么大事」时使用。详见 `.claude/skills/holdings-news/SKILL.md`。
@@ -243,6 +248,8 @@ The app reads from three sources (priority order):
 3. **`watchlist.csv`** / **`holdings.csv`** — preferred over the JSON arrays for watch items and holdings; CSV takes priority when both exist
 
 `Config.__init__` loads JSON then CSV and validates. Missing a required key produces a `ConfigValidationError`.
+
+`watchlist_config.json` 的 `日内顶部雷达` 段控制日内顶部/底部雷达：`启用`、`推送微信`、`扫描间隔秒`（默认 60）、`额外标的`（额外纳入的代码列表）。
 
 港股标的用 5 位代码（前导零保留，如 `00700`），`market` 留空即自动识别为 HK，`type` 填 `其他` 使告警正常触发。
 

@@ -451,6 +451,32 @@ class Config:
         value = self._raw.get("做T监控", {}).get("扫描间隔秒", 30)
         return max(10, safe_int(value, 30))
 
+    # ---- 日内顶部雷达 ----
+
+    @property
+    def intraday_top_enabled(self) -> bool:
+        """是否启用日内顶部雷达（指数 + 高β持仓）"""
+        return self._raw.get("日内顶部雷达", {}).get("启用", True)
+
+    @property
+    def intraday_top_push_enabled(self) -> bool:
+        """日内顶部雷达是否推送微信"""
+        return self._raw.get("日内顶部雷达", {}).get("推送微信", True)
+
+    @property
+    def intraday_top_interval(self) -> int:
+        """日内顶部雷达扫描节流间隔（秒）"""
+        value = self._raw.get("日内顶部雷达", {}).get("扫描间隔秒", 60)
+        return max(30, safe_int(value, 60))
+
+    @property
+    def intraday_top_extra_codes(self) -> list[str]:
+        """额外纳入顶部雷达的代码列表"""
+        value = self._raw.get("日内顶部雷达", {}).get("额外标的", [])
+        if not isinstance(value, list):
+            return []
+        return [str(v).strip() for v in value if str(v).strip()]
+
     # ---- 加减仓监控 ----
 
     @property

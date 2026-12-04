@@ -181,7 +181,12 @@ def read_history(code: str, market: str, lookback_days: Optional[int] = None) ->
 
 
 def write(code: str, market: str, klines: list[KlineData]) -> None:
-    """把远端结果 merge 写回（唯一索引去重），失败静默降级。"""
+    """把远端结果 merge 写回（唯一索引 upsert），失败静默降级。
+
+    盘中同一根 5min bar 会先以「未走完」的形态被抓取落库，收盘后再次拉取
+    才是完整 bar。因此这里必须用 REPLACE（覆盖旧值）而不是 IGNORE，
+    否则盘中写入的半截 bar 会被永久冻结，所有读缓存的信号都基于残缺数据。
+    """
     if not klines:
         return
     try:
@@ -204,7 +209,7 @@ def write(code: str, market: str, klines: list[KlineData]) -> None:
             with duckdb.connect(str(_db_path())) as con:
                 _ensure_schema(con)
                 con.executemany(
-                    "INSERT OR IGNORE INTO min5_kline "
+                    "INSERT OR REPLACE INTO min5_kline "
                     "(code, market, trade_date, ts, open, high, low, close, volume) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     rows,

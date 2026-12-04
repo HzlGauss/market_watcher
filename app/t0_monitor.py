@@ -23,6 +23,26 @@ from .technical import fetch_historical_kline
 from .http_client import serverchan_client
 from .regime import gate_position
 from .t0_factors import classify_axes, resonance_count as _resonance_count
+from .utils import log as watch_log
+from .intraday_top import (
+    BOTTOM_LABEL,
+    BOTTOM_RANK,
+    LEVEL_L1,
+    LEVEL_L2,
+    LEVEL_L3,
+    LEVEL_LABEL,
+    LEVEL_RANK,
+    INDEX_TARGETS,
+    BottomState,
+    TopContextWarning,
+    TopState,
+    build_context_warnings,
+    evaluate_bottom_state,
+    evaluate_top_state,
+    is_high_beta,
+    should_alert,
+)
+from .sector_proxy import proxy_etf, sector_for
 
 
 log = logging.getLogger(__name__)
@@ -674,7 +694,11 @@ class T0MonitorThread(threading.Thread):
                  t0_enabled: bool = True,
                  position_enabled: bool = False,
                  position_push: bool = False,
-                 position_interval: int = 300):
+                 position_interval: int = 300,
+                 top_radar_enabled: bool = True,
+                 top_radar_push: bool = False,
+                 top_radar_interval: int = 60,
+                 top_radar_extra_codes: Optional[List[str]] = None):
         """
         初始化做T监控线程
 
@@ -689,6 +713,10 @@ class T0MonitorThread(threading.Thread):
             position_enabled: 是否启用加减仓监控（持仓 + 日K周期阶段）
             position_push: 是否启用加减仓信号微信推送
             position_interval: 加减仓扫描节流间隔（秒），默认300秒
+            top_radar_enabled: 是否启用日内顶部雷达
+            top_radar_push: 顶部雷达是否推送微信
+            top_radar_interval: 顶部雷达扫描节流间隔（秒），默认60秒
+            top_radar_extra_codes: 额外纳入顶部雷达的代码（如自选高β股）
         """
         super().__init__(daemon=True, name="T0Monitor")
         self._watch_items = watch_items
@@ -714,6 +742,20 @@ class T0MonitorThread(threading.Thread):
         self._daily_cache: Dict[str, tuple[List[KlineData], float]] = {}
         self._last_position_signals: Dict[str, PositionSignal] = {}
         self._last_position_scan_ts = 0.0
+        # 日内顶部雷达
+        self._top_enabled = top_radar_enabled
+        self._top_push = top_radar_push
+        self._top_interval = max(30, int(top_radar_interval))
+        self._top_extra_codes = [c for c in (top_radar_extra_codes or []) if c]
+        self._top_cache: Dict[str, tuple[List[KlineData], float]] = {}
+        # {code: (level, alert_ts, price)}，用于「只升级/冷却后才再报」
+        self._top_last_alert: Dict[str, tuple[str, float, float]] = {}
+        self._top_last_states: Dict[str, TopState] = {}
+        # 日内底部雷达（镜像）
+        self._bottom_last_alert: Dict[str, tuple[str, float, float]] = {}
+        self._bottom_last_states: Dict[str, BottomState] = {}
+        self._top_last_scan_ts = 0.0
+        self._top_day = ""
         self._stop_event = threading.Event()
 
     @property
@@ -845,6 +887,10 @@ class T0MonitorThread(threading.Thread):
             if pos_signals:
                 self._handle_position_signals(pos_signals)
 
+        # 日内顶部/底部雷达（指数 + 高β持仓，节流扫描）
+        if self._top_enabled:
+            self._scan_intraday_reversal()
+
         # 每轮扫描后写信号快照，供盘中随时查询最新挂单价/支撑压力
         self._write_snapshot()
 
@@ -895,6 +941,463 @@ class T0MonitorThread(threading.Thread):
                 json.dump(snap, f, ensure_ascii=False, indent=2)
         except Exception as e:
             log.warning(f"写做T信号快照失败: {e}")
+
+    # ========================================================
+    # 日内顶部雷达（指数 + 高β持仓）
+    # ========================================================
+
+    # 同一等级重复提醒的冷却（秒）；升级不受此限制。
+    # L3 基本一天只报一次，避免下跌日下午每小时刷屏。
+    TOP_COOLDOWN = {"L1": 1800, "L2": 3600, "L3": 14400}
+    BOTTOM_COOLDOWN = {"B1": 1800, "B2": 3600, "B3": 14400}
+    TOP_CACHE_TTL = 120
+
+    def _top_targets(self) -> List[tuple]:
+        """顶部雷达监控池：基准指数 + 高β持仓/自选 + 额外配置代码。"""
+        targets: List[tuple] = []
+        seen: set = set()
+
+        for code, market, name, applicable in INDEX_TARGETS:
+            targets.append((code, market, name, applicable))
+            seen.add(code)
+
+        for item in self._watch_items:
+            if item.code in seen:
+                continue
+            # 港股/北交所缺可靠 5min 分钟源，跳过
+            if getattr(item, "market", "") in ("HK", "BJ"):
+                continue
+            if not is_high_beta(item.code, item.name):
+                continue
+            targets.append((item.code, item.market, item.name, True))
+            seen.add(item.code)
+            self._add_sector_proxy(targets, seen, item.code, item.name)
+
+        if self._top_extra_codes:
+            from .helpers import _detect_market
+            known = {i.code: i for i in self._watch_items}
+            for code in self._top_extra_codes:
+                if code in seen:
+                    continue
+                market = _detect_market(code, known[code].market if code in known else "")
+                if market in ("HK", "BJ"):
+                    continue
+                name = known[code].name if code in known else code
+                targets.append((code, market, name, is_high_beta(code, name)))
+                seen.add(code)
+                self._add_sector_proxy(targets, seen, code, name)
+        return targets
+
+    @staticmethod
+    def _add_sector_proxy(targets: List[tuple], seen: set, code: str, name: str) -> None:
+        """把持仓所属行业的代表 ETF 加入雷达池（用于行业级传导）。"""
+        sector = sector_for(code, name)
+        if not sector:
+            return
+        proxy = proxy_etf(sector)
+        if not proxy:
+            return
+        pcode, pmarket, pname = proxy
+        if pcode in seen:
+            return
+        targets.append((pcode, pmarket, pname, True))
+        seen.add(pcode)
+
+    def _get_top_klines(self, code: str, market: str) -> Optional[List[KlineData]]:
+        """获取顶部雷达用的 5 分钟 K 线（带缓存）。"""
+        now = time.time()
+        cached = self._top_cache.get(code)
+        if cached and (now - cached[1]) < self.TOP_CACHE_TTL:
+            return cached[0]
+        try:
+            bars = fetch_historical_kline(code, market, days=2, scale=5)
+            if bars:
+                self._top_cache[code] = (bars, now)
+                return bars
+        except Exception as e:
+            log.debug(f"顶部雷达K线获取失败 {code}: {e}")
+        if cached:
+            return cached[0]
+        return None
+
+    def _scan_intraday_reversal(self):
+        """扫描指数与高β持仓的日内顶部/底部状态，只在新等级/冷却到期时提示。"""
+        now = time.time()
+        if now - self._top_last_scan_ts < self._top_interval:
+            return
+        self._top_last_scan_ts = now
+
+        alerts: List[TopState] = []
+        bottom_alerts: List[BottomState] = []
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        for code, market, name, applicable in self._top_targets():
+            bars = self._get_top_klines(code, market)
+            if not bars:
+                continue
+            day = bars[-1].date[:10] if bars else ""
+            # 只认当天数据：09:15~09:35 分钟源仍停留在昨日，避免把昨日
+            # 顶部/底部当成今日信号推送
+            if day != today_str:
+                continue
+            if self._top_day and day != self._top_day:
+                self._top_last_alert.clear()
+                self._top_last_states.clear()
+                self._bottom_last_alert.clear()
+                self._bottom_last_states.clear()
+            self._top_day = day
+
+            st = evaluate_top_state(code, name, bars, applicable=applicable)
+            if st is not None:
+                self._top_last_states[code] = st
+                if st.level and st.applicable:
+                    prev = self._top_last_alert.get(code)
+                    cooldown = self.TOP_COOLDOWN.get(st.level, 1800)
+                    if (prev is None
+                            or should_alert(prev[0], st.level)
+                            or (prev[0] == st.level and now - prev[1] >= cooldown)):
+                        alerts.append(st)
+                        self._top_last_alert[code] = (st.level, now, st.price)
+
+            bst = evaluate_bottom_state(code, name, bars, applicable=applicable)
+            if bst is not None:
+                self._bottom_last_states[code] = bst
+                # B1 只在「潜在向上空间/盈亏比够大」时才推送，避免下跌日满地 B1 噪音；
+                # 空间一般的 B1 仍留在快照/skill 里备查。
+                if bst.level and bst.applicable and not (
+                        bst.level == "B1" and not bst.space_large):
+                    prev = self._bottom_last_alert.get(code)
+                    cooldown = self.BOTTOM_COOLDOWN.get(bst.level, 1800)
+                    upgraded = BOTTOM_RANK.get(bst.level, 0) > BOTTOM_RANK.get(prev[0], 0) if prev else True
+                    if (prev is None or upgraded
+                            or (prev[0] == bst.level and now - prev[1] >= cooldown)):
+                        bottom_alerts.append(bst)
+                        self._bottom_last_alert[code] = (bst.level, now, bst.price)
+
+        # 上游（大盘/行业代理 ETF）→ 持仓的背景传导
+        holdings = [
+            (i.code, i.name) for i in self._watch_items
+            if getattr(i, "market", "") not in ("HK", "BJ")
+        ]
+        context = build_context_warnings(self._top_last_states, holdings)
+
+        if alerts:
+            alerts.sort(key=lambda s: (-LEVEL_RANK.get(s.level, 0), s.retrace_pct))
+            self._print_top_alerts(alerts, context)
+            self._log_top_events(alerts, context)
+            if self._top_push:
+                self._push_top_alerts(alerts, context)
+
+        if bottom_alerts:
+            bottom_alerts.sort(
+                key=lambda s: (-BOTTOM_RANK.get(s.level, 0), -(s.upside_pct or 0))
+            )
+            self._print_bottom_alerts(bottom_alerts)
+            self._log_bottom_events(bottom_alerts)
+            if self._top_push:
+                self._push_bottom_alerts(bottom_alerts)
+
+        self._write_top_snapshot(context)
+        self._write_bottom_snapshot()
+
+    def _print_top_alerts(self, alerts: List[TopState],
+                          context: Optional[List[TopContextWarning]] = None):
+        """控制台醒目横幅：红底/黄框 + 逐标的触发链路 + 上游传导。"""
+        from .presenter import Color
+
+        now_str = datetime.now().strftime("%H:%M:%S")
+        top_level = max((s.level for s in alerts), key=lambda lv: LEVEL_RANK.get(lv, 0))
+        color = Color.RED if top_level == LEVEL_L3 else Color.YELLOW
+        bar = "█" * 78
+
+        print()
+        print(f"{color}{bar}{Color.RESET}")
+        print(f"{color}{Color.BOLD}  ⚡ 日内顶部雷达  {LEVEL_LABEL.get(top_level, top_level)}  "
+              f"{now_str}{Color.RESET}")
+        print(f"{color}{bar}{Color.RESET}")
+
+        for st in alerts:
+            icon = "🔴" if st.level == LEVEL_L3 else ("🟠" if st.level == LEVEL_L2 else "🟡")
+            print(f"\n  {icon} {Color.BOLD}{st.name}({st.code}){Color.RESET}  "
+                  f"{color}{LEVEL_LABEL.get(st.level, st.level)}{Color.RESET}")
+            gap = f"  开盘缺口{st.gap_pct:+.2f}%" if st.gap_pct is not None else ""
+            print(f"     现价 {st.price:.3f} | 日内高点 {st.day_high:.3f}@{st.high_time}"
+                  f" | 距高 {st.retrace_pct:+.2f}%{gap}")
+            chain = [
+                f"{hit.level} {hit.time}@{hit.price:.3f}"
+                for hit in (st.l1, st.l2, st.l3) if hit
+            ]
+            if chain:
+                print(f"     {' → '.join(chain)}")
+            for r in st.reasons[:3]:
+                print(f"     {Color.DIM}· {r}{Color.RESET}")
+            if st.level == LEVEL_L2:
+                print(f"     {Color.YELLOW}→ 高β持仓考虑减仓/止盈，做T不追多{Color.RESET}")
+            elif st.level == LEVEL_L3:
+                print(f"     {Color.RED}→ 下跌加速，优先降仓，勿抄底接飞刀{Color.RESET}")
+
+        # 环境参照：权重是否护盘
+        ctx = self._top_last_states.get("000016")
+        if ctx and ctx.applicable is False:
+            small = self._top_last_states.get("000852") or self._top_last_states.get("399006")
+            if small:
+                div = small.retrace_pct - ctx.retrace_pct
+                note = "权重护盘、小票先崩（结构性风险）" if div < -0.5 else "大小盘同步走弱"
+                print(f"\n  {Color.DIM}环境：上证50 距高{ctx.retrace_pct:+.2f}% vs "
+                      f"{small.name} {small.retrace_pct:+.2f}% → {note}{Color.RESET}")
+
+        # 上游传导：大盘/行业顶部 → 相关持仓（背景标注，不替代自身信号）
+        if context:
+            print(f"\n  {Color.CYAN}🌐 上游传导（背景标注，不替代个股自身信号）{Color.RESET}")
+            for w in context[:12]:
+                own = f"自身{w.own_level}" if w.own_level else "自身未触发"
+                print(f"     {Color.CYAN}· {w.name}({w.code}){Color.RESET}  "
+                      f"{Color.DIM}{own}  |  {w.summary}{Color.RESET}")
+            if len(context) > 12:
+                print(f"     {Color.DIM}… 另有 {len(context) - 12} 只{Color.RESET}")
+
+        print(f"{color}{bar}{Color.RESET}")
+        print(f"  {Color.DIM}L1=预警(勿追高)  L2=确认(考虑减仓)  L3=加速(优先降仓)"
+              f" | 仅对高β品种有效，权重/红利不适用{Color.RESET}\n")
+
+    def _push_top_alerts(self, alerts: List[TopState],
+                         context: Optional[List[TopContextWarning]] = None):
+        """推送日内顶部雷达到微信（Server酱）。"""
+        sendkey = os.environ.get("SCT_SENDKEY")
+        if not sendkey:
+            log.debug("未配置 SCT_SENDKEY，跳过顶部雷达推送")
+            return
+
+        top_level = max((s.level for s in alerts), key=lambda lv: LEVEL_RANK.get(lv, 0))
+        now_str = datetime.now().strftime("%m-%d %H:%M")
+        names = " ".join(s.name for s in alerts[:3])
+        title = f"⚡日内顶部 {LEVEL_LABEL.get(top_level, top_level)} | {names} | {now_str}"
+
+        lines = [f"# ⚡ 日内顶部雷达（{LEVEL_LABEL.get(top_level, top_level)}）\n",
+                 f"触发时间: {now_str}\n",
+                 "| 标的 | 现价 | 日内高点 | 距高 | 触发链路 |",
+                 "| --- | ---: | ---: | ---: | --- |"]
+        for s in alerts:
+            chain = " → ".join(
+                f"{h.level} {h.time}" for h in (s.l1, s.l2, s.l3) if h
+            ) or "--"
+            lines.append(
+                f"| {s.name}({s.code}) | {s.price:.3f} | {s.day_high:.3f}@{s.high_time} | "
+                f"{s.retrace_pct:+.2f}% | {chain} |")
+        lines.append("")
+        for s in alerts:
+            lines.append(f"**{s.name}**：{s.reasons[0] if s.reasons else ''}")
+
+        if context:
+            lines.append("")
+            lines.append("## 🌐 上游传导（背景标注，不替代个股自身信号）")
+            lines.append("")
+            lines.append("| 持仓 | 自身 | 上游 |")
+            lines.append("| --- | --- | --- |")
+            for w in context[:12]:
+                own = w.own_level or "未触发"
+                lines.append(f"| {w.name}({w.code}) | {own} | {w.summary} |")
+            if len(context) > 12:
+                lines.append(f"| … | | 另有 {len(context) - 12} 只 |")
+
+        lines.append("")
+        lines.append("> L1=预警(勿追高) / L2=确认(高β持仓考虑减仓) / L3=加速(优先降仓)。"
+                     "仅对创业板/中证1000/科创/高β主题有效，权重红利不适用。")
+        content = "\n".join(lines)
+
+        try:
+            url = f"/{sendkey}.send"
+            resp = serverchan_client.post(url, data={"title": title, "desp": content})
+            if resp and resp.status_code == 200 and resp.json().get("code") == 0:
+                log.info(f"日内顶部雷达推送成功: {len(alerts)}个信号")
+            else:
+                log.warning("日内顶部雷达推送失败")
+        except Exception as e:
+            log.error(f"日内顶部雷达推送异常: {e}")
+
+    def _log_top_events(self, alerts: List[TopState],
+                        context: Optional[List[TopContextWarning]] = None):
+        """落库 state/intraday_top_events.jsonl，供回测/复盘。"""
+        try:
+            state_dir = Path(__file__).resolve().parent.parent / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            now = datetime.now()
+            with open(state_dir / "intraday_top_events.jsonl", "a", encoding="utf-8") as f:
+                for st in alerts:
+                    rec = st.to_dict()
+                    rec.update({
+                        "event_ts": round(time.time(), 3),
+                        "date": now.strftime("%Y-%m-%d"),
+                        "event_time": now.strftime("%H:%M:%S"),
+                    })
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            for st in alerts:
+                # 同时落到 logs/watcher.log（watcher logger 才有文件 handler）
+                watch_log.warning(
+                    f"⚡ 日内顶部[{st.level_label}] {st.name}({st.code}) "
+                    f"现价{st.price:.3f} 高点{st.day_high:.3f}@{st.high_time} "
+                    f"距高{st.retrace_pct:+.2f}% | {st.reasons[0] if st.reasons else ''}"
+                )
+            if context:
+                top = "；".join(f"{w.name}←{w.summary}" for w in context[:6])
+                watch_log.warning(f"🌐 上游顶部传导 {len(context)} 只高β持仓：{top}")
+        except Exception as e:
+            log.warning(f"写日内顶部事件失败: {e}")
+
+    def _write_top_snapshot(self, context: Optional[List[TopContextWarning]] = None):
+        """写 state/intraday_top_signals.json（覆盖），供 skill 盘中查询。"""
+        try:
+            state_dir = Path(__file__).resolve().parent.parent / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            snap = {
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "states": {code: st.to_dict() for code, st in self._top_last_states.items()},
+                "context": [w.to_dict() for w in (context or [])],
+            }
+            with open(state_dir / "intraday_top_signals.json", "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            log.debug(f"写日内顶部快照失败: {e}")
+
+    # ---------- 日内底部雷达（镜像） ----------
+
+    def _print_bottom_alerts(self, alerts: List[BottomState]):
+        """控制台醒目横幅（绿色）：底部确认 + 向上空间/盈亏比。"""
+        from .presenter import Color
+
+        now_str = datetime.now().strftime("%H:%M:%S")
+        top_level = max((s.level for s in alerts), key=lambda lv: BOTTOM_RANK.get(lv, 0))
+        color = Color.GREEN if top_level != "B3" else f"{Color.BOLD}{Color.GREEN}"
+        bar = "█" * 78
+
+        print()
+        print(f"{color}{bar}{Color.RESET}")
+        print(f"{color}{Color.BOLD}  🌱 日内底部雷达  {BOTTOM_LABEL.get(top_level, top_level)}  "
+              f"{now_str}{Color.RESET}")
+        print(f"{color}{bar}{Color.RESET}")
+
+        for st in alerts:
+            icon = "💚" if st.level == "B3" else ("🟢" if st.level == "B2" else "🟡")
+            print(f"\n  {icon} {Color.BOLD}{st.name}({st.code}){Color.RESET}  "
+                  f"{color}{BOTTOM_LABEL.get(st.level, st.level)}{Color.RESET}")
+            print(f"     现价 {st.price:.3f} | 日内低点 {st.day_low:.3f}@{st.low_time}"
+                  f" | 反弹 {st.rebound_pct:+.2f}%")
+            chain = [
+                f"{hit.level} {hit.time}@{hit.price:.3f}"
+                for hit in (st.b1, st.b2, st.b3) if hit
+            ]
+            if chain:
+                print(f"     {' → '.join(chain)}")
+            for r in st.reasons[:3]:
+                print(f"     {Color.DIM}· {r}{Color.RESET}")
+            if st.upside_pct is not None:
+                rr_txt = f" | 盈亏比 {st.rr:.1f}x" if st.rr else ""
+                stop_txt = f" | 止损空间 {st.downside_pct:.2f}%" if st.downside_pct else ""
+                if st.space_ok:
+                    ok = f"{Color.GREEN}✅ 空间充足{Color.RESET}"
+                elif st.level == "B1" and st.space_large:
+                    ok = f"{Color.YELLOW}🟡 潜在空间充足（待确认）{Color.RESET}"
+                else:
+                    ok = f"{Color.DIM}空间一般{Color.RESET}"
+                print(f"     向上空间 {st.upside_pct:+.2f}%（至 {st.overhead:.3f}）"
+                      f"{stop_txt}{rr_txt}  {ok}")
+            if st.level == "B2":
+                print(f"     {Color.GREEN}→ 底部确认：可试仓/做T低吸，止损放信号低点{Color.RESET}")
+            elif st.level == "B3":
+                print(f"     {Color.GREEN}→ 底部启动：右侧确认，回踩不破 VWAP 可加{Color.RESET}")
+
+        print(f"{color}{bar}{Color.RESET}")
+        print(f"  {Color.DIM}B1=预警(停止杀跌)  B2=确认(试仓/低吸)  B3=启动(右侧加仓)"
+              f" | 向上空间=到昨收/今开/早盘高点的最近压力{Color.RESET}\n")
+
+    def _push_bottom_alerts(self, alerts: List[BottomState]):
+        """推送日内底部雷达到微信（Server酱）。"""
+        sendkey = os.environ.get("SCT_SENDKEY")
+        if not sendkey:
+            log.debug("未配置 SCT_SENDKEY，跳过底部雷达推送")
+            return
+
+        top_level = max((s.level for s in alerts), key=lambda lv: BOTTOM_RANK.get(lv, 0))
+        now_str = datetime.now().strftime("%m-%d %H:%M")
+        names = " ".join(s.name for s in alerts[:3])
+        title = f"🌱日内底部 {BOTTOM_LABEL.get(top_level, top_level)} | {names} | {now_str}"
+
+        lines = [f"# 🌱 日内底部雷达（{BOTTOM_LABEL.get(top_level, top_level)}）\n",
+                 f"触发时间: {now_str}\n",
+                 "| 标的 | 现价 | 日内低点 | 反弹 | 向上空间 | 盈亏比 | 链路 |",
+                 "| --- | ---: | ---: | ---: | ---: | ---: | --- |"]
+        for s in alerts:
+            chain = " → ".join(f"{h.level} {h.time}" for h in (s.b1, s.b2, s.b3) if h) or "--"
+            up = f"{s.upside_pct:+.2f}%" if s.upside_pct is not None else "--"
+            rr = f"{s.rr:.1f}x" if s.rr else "--"
+            lines.append(
+                f"| {s.name}({s.code}) | {s.price:.3f} | {s.day_low:.3f}@{s.low_time} | "
+                f"{s.rebound_pct:+.2f}% | {up} | {rr} | {chain} |")
+        lines.append("")
+        for s in alerts:
+            if s.space_ok:
+                flag = "✅空间充足"
+            elif s.level == "B1" and s.space_large:
+                flag = "🟡潜在空间充足(待确认)"
+            else:
+                flag = "空间一般"
+            lines.append(f"**{s.name}**：{flag}；{s.reasons[0] if s.reasons else ''}")
+        lines.append("")
+        lines.append("> B1=预警(停止杀跌) / B2=确认(试仓/低吸，止损放信号低点) / "
+                     "B3=启动(右侧加仓)。仅对高β品种有效。")
+        content = "\n".join(lines)
+
+        try:
+            url = f"/{sendkey}.send"
+            resp = serverchan_client.post(url, data={"title": title, "desp": content})
+            if resp and resp.status_code == 200 and resp.json().get("code") == 0:
+                log.info(f"日内底部雷达推送成功: {len(alerts)}个信号")
+            else:
+                log.warning("日内底部雷达推送失败")
+        except Exception as e:
+            log.error(f"日内底部雷达推送异常: {e}")
+
+    def _log_bottom_events(self, alerts: List[BottomState]):
+        """落库 state/intraday_bottom_events.jsonl + watcher.log。"""
+        try:
+            state_dir = Path(__file__).resolve().parent.parent / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            now = datetime.now()
+            with open(state_dir / "intraday_bottom_events.jsonl", "a", encoding="utf-8") as f:
+                for st in alerts:
+                    rec = st.to_dict()
+                    rec.update({
+                        "event_ts": round(time.time(), 3),
+                        "date": now.strftime("%Y-%m-%d"),
+                        "event_time": now.strftime("%H:%M:%S"),
+                    })
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            for st in alerts:
+                up = f"{st.upside_pct:+.2f}%" if st.upside_pct is not None else "--"
+                rr = f"{st.rr:.1f}x" if st.rr else "--"
+                flag = (" ✅" if st.space_ok
+                        else (" 🟡待确认" if st.level == "B1" and st.space_large else ""))
+                watch_log.warning(
+                    f"🌱 日内底部[{st.level_label}] {st.name}({st.code}) "
+                    f"现价{st.price:.3f} 低点{st.day_low:.3f}@{st.low_time} "
+                    f"反弹{st.rebound_pct:+.2f}% 空间{up} RR{rr}{flag}"
+                    f" | {st.reasons[0] if st.reasons else ''}"
+                )
+        except Exception as e:
+            log.warning(f"写日内底部事件失败: {e}")
+
+    def _write_bottom_snapshot(self):
+        """写 state/intraday_bottom_signals.json（覆盖），供 skill 盘中查询。"""
+        try:
+            state_dir = Path(__file__).resolve().parent.parent / "state"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            snap = {
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "states": {code: st.to_dict() for code, st in self._bottom_last_states.items()},
+            }
+            with open(state_dir / "intraday_bottom_signals.json", "w", encoding="utf-8") as f:
+                json.dump(snap, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            log.debug(f"写日内底部快照失败: {e}")
 
     def _log_signal_event(self, sig: T0Signal):
         """把新触发的做T信号追加到 state/t0_signal_events.jsonl。
