@@ -88,7 +88,7 @@ def _show_menu() -> str:
     print(f"  {Color.CYAN}W{Color.RESET}. Weekly Review (周报·持仓+自选)")
     print(f"  {Color.CYAN}M{Color.RESET}. Miaoxiang AI (东方财富妙想)")
     print(f"  {Color.CYAN}U{Color.RESET}. Data Sync (日K + 估值 + 持仓ETF日K 本地库更新)")
-    print(f"  {Color.CYAN}E{Color.RESET}. ETF Share Sync (持仓ETF申赎份额·官方口径·本地库更新)")
+    print(f"  {Color.CYAN}E{Color.RESET}. ETF Sync (申赎份额 + 全市场折溢价 + 持仓ETF全景·盘后)")
     print(f"  {Color.CYAN}F{Color.RESET}. Financial Statements Sync (三张报表落库·财报季后)")
     print(f"  {Color.CYAN}B{Color.RESET}. Blue-Chip / White-Horse Screen (白马蓝筹筛选·本地库)")
     print(f"  {Color.CYAN}0{Color.RESET}. Exit")
@@ -1075,17 +1075,63 @@ def _run_etf_share_sync() -> None:
         print(f"{Color.RED}  ❌ 持仓 ETF 份额落盘失败: {e}{Color.RESET}\n")
 
 
-def _run_etf_share_sync_menu() -> None:
-    """主菜单「ETF 申赎份额同步」：持仓 ETF 份额落盘（官方盘后申赎口径），独立于日K/估值更新。
+def _run_etf_premium_sync() -> None:
+    """全市场 ETF 折溢价落库（tools/etf_premium.py sync）。
 
-    独立成项的原因：数据源更新时间不同。日K/估值是 T+1、盘前即可同步；而 ETF 份额（申赎）
-    是交易所盘后披露——上交所逐日精确、当日 17:30 后陆续发布、22:00 稳妥，深交所为快照 T+1
-    推断。故单独设菜单项，收盘后/晚间跑，不随每日盘前数据同步一起走。
+    同花顺官方净值 × 新浪行情价，同花顺净值当日发布后（约 22:00 稳妥）同日可比。
+    需要 akshare + duckdb 同一解释器（MARKETDB_PYTHON）。
     """
-    print(f"\n{Color.BOLD}{Color.CYAN}📦 ETF 申赎份额同步（官方盘后申赎口径）{Color.RESET}")
-    print(f"{Color.DIM}  数据源：上交所逐日精确 + 深交所快照 T+1；当日份额 17:30 后陆续发布、22:00 稳妥。{Color.RESET}")
-    print(f"{Color.DIM}  与日K/估值（T+1、盘前即可同步）更新时间不同，故独立成项，收盘后/晚间跑。{Color.RESET}\n")
+    tool = BASE_DIR / "tools" / "etf_premium.py"
+    py = os.environ.get("MARKETDB_PYTHON") or sys.executable
+    print(f"{Color.BOLD}全市场 ETF 折溢价落库:{Color.RESET}")
+    try:
+        rc = subprocess.run([py, str(tool), "sync"], cwd=str(BASE_DIR)).returncode
+        if rc == 0:
+            print(f"{Color.GREEN}  ✅ 全市场折溢价落库完成{Color.RESET}\n")
+        else:
+            print(f"{Color.YELLOW}  ⚠️ 折溢价落库退出码 {rc}（可能缺 duckdb/akshare 或同花顺限流）{Color.RESET}\n")
+    except Exception as e:
+        print(f"{Color.RED}  ❌ 折溢价落库失败: {e}{Color.RESET}\n")
+
+
+def _run_etf_premium_holdings() -> None:
+    """持仓 ETF 全景表（tools/etf_premium.py holdings）：折溢价 + 估值分位 + 五档资金流。"""
+    tool = BASE_DIR / "tools" / "etf_premium.py"
+    py = os.environ.get("MARKETDB_PYTHON") or sys.executable
+    print(f"{Color.BOLD}持仓 ETF 全景表:{Color.RESET}")
+    try:
+        rc = subprocess.run([py, str(tool), "holdings"], cwd=str(BASE_DIR)).returncode
+        if rc == 0:
+            print(f"{Color.GREEN}  ✅ 持仓 ETF 全景表完成{Color.RESET}\n")
+        else:
+            print(f"{Color.YELLOW}  ⚠️ 持仓 ETF 全景表退出码 {rc}{Color.RESET}\n")
+    except Exception as e:
+        print(f"{Color.RED}  ❌ 持仓 ETF 全景表失败: {e}{Color.RESET}\n")
+
+
+def _run_etf_share_sync_menu() -> None:
+    """主菜单「ETF 盘后数据」：申赎份额落盘 + 全市场折溢价落库 +（可选）持仓 ETF 全景表。
+
+    独立成项的原因：三项数据源均为**盘后**发布。日K/估值是 T+1、盘前即可同步；而
+    ETF 份额是交易所盘后披露（上交所逐日精确、17:30 后陆续发布、22:00 稳妥，深交所快照
+    T+1）；折溢价需等同花顺当日净值发布（约 22:00）才能同日比价。故单独设菜单项，
+    收盘后/晚间跑，不随每日盘前数据同步一起走。持仓全景表走妙想（估值分位+五档资金流）
+    较慢，故设为可选（输入 y 才跑）。
+    """
+    print(f"\n{Color.BOLD}{Color.CYAN}📦 ETF 盘后数据（申赎份额 + 全市场折溢价 + 持仓全景）{Color.RESET}")
+    print(f"{Color.DIM}  数据源：上交所逐日精确 + 深交所快照 T+1；同花顺官方净值 × 新浪行情价。{Color.RESET}")
+    print(f"{Color.DIM}  均为盘后口径：份额 17:30 后陆续发布、净值约 22:00 稳妥，故收盘后/晚间跑。{Color.RESET}\n")
+    # ① 申赎份额落盘（官方口径）
     _run_etf_share_sync()
+    # ② 全市场折溢价落库（免费批量）
+    _run_etf_premium_sync()
+    # ③ 持仓 ETF 全景表（妙想，较慢，可选）
+    try:
+        ans = input(f"{Color.DIM}  是否生成持仓 ETF 全景表（折溢价+估值分位+五档资金流，妙想约1分钟）? [y/N]: {Color.RESET}").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        ans = ""
+    if ans in ("y", "yes", "1"):
+        _run_etf_premium_holdings()
 
 
 def _run_financials_sync() -> None:
