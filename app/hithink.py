@@ -52,6 +52,26 @@ def thscode(code: str, market: str = "") -> str:
 # 这些通常退避重试即可恢复；其余业务错误（1002 参数非法、3001 代码不存在等）直接返回 None。
 _RETRY_CODES = {429, 4001, 5001, 5002, 5003}
 
+# 盘前/非交易时段，A 股实时快照是上一交易日的陈旧数据，上游按「超过 30s 硬过期」返回
+# 5003（A-share snapshot exceeded hard expiry PT30S）。秒级重试无法恢复 → 不重试；
+# 同一端点日志加 60s 冷却，避免每轮扫描刷屏。连续竞价时段出现才升级为 WARNING。
+_EXPIRY_LOG_TS: dict[str, float] = {}
+
+
+def _log_snapshot_expired(path: str, msg: str) -> None:
+    now = time.time()
+    if now - _EXPIRY_LOG_TS.get(path, 0.0) < 60:
+        return
+    _EXPIRY_LOG_TS[path] = now
+    t = datetime.now(_SH_TZ)
+    minutes = t.hour * 60 + t.minute
+    in_session = (570 <= minutes < 690) or (780 <= minutes < 900)  # 09:30-11:30 / 13:00-15:00
+    text = f"同花顺快照已过期(code=5003, {msg})，跳过本轮："
+    if in_session:
+        log.warning(text + "连续竞价时段出现，疑似上游异常")
+    else:
+        log.info(text + "非连续竞价时段属正常，开盘后自动恢复")
+
 
 def _get(path: str, params: Optional[dict] = None, _retries: int = 2):
     """带鉴权 GET，返回 payload 的 data 字段；key 缺失 / 失败 / 业务错误返回 None。
@@ -73,6 +93,11 @@ def _get(path: str, params: Optional[dict] = None, _retries: int = 2):
         code = payload.get("code")
         if code == 0:
             return payload.get("data")
+        msg = str(payload.get("message") or "")
+        # 快照硬过期是确定性的（盘前/非交易时段拿不到新快照），重试只会白等 5.5s。
+        if code == 5003 and "hard expiry" in msg:
+            _log_snapshot_expired(path, msg)
+            return None
         if code in _RETRY_CODES and attempt < _retries:
             wait = 1.5 * (attempt + 1)
             log.warning(f"同花顺接口瞬时错误(code={code})，{wait:.1f}s 后重试({attempt + 1}/{_retries})...")

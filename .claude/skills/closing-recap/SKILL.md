@@ -16,8 +16,8 @@ py .claude/skills/closing-recap/recap_holdings.py
 
 | 字段 | 首选 | 兜底 | 说明 |
 |---|---|---|---|
-| 今日收盘价/涨跌幅 | `state/close_drift_latest.json`（`c1500` + `day_pct`，收盘竞价定盘价） | 本地资金流快照 → 妙想 | close_drift 命中即真收盘；回退到资金流快照时标注「·盘中」 |
-| 今日主力净流入 | `data/fund_flow_intraday.duckdb` 最后一条（东财源） | 妙想 | **须落库到尾盘（≥14:45）才用本地**；否则东财反爬致部分标的中午停更、盘中累计失真，自动回退妙想全天口径 |
+| 今日收盘价/涨跌幅 | `state/close_drift_latest.json`（`c1500` + `day_pct`，收盘竞价定盘价，**校验 trade_date=今天**） | 本地资金流快照 → **腾讯行情** → 妙想 | close_drift 命中即真收盘；回退到资金流/腾讯盘中快照时标注「·盘中」。北交所（92xxxx）在 close_drift 与资金流库里都没有价格，妙想会返回上一交易日旧值，故走腾讯行情兜底（`qt.gtimg.cn`，校验日期=今天） |
+| 今日主力净流入 | `data/fund_flow_intraday.duckdb` 最后一条（东财源，**只取今天**） | 妙想 | 个股：**须落库到尾盘（≥14:45）才用本地**；否则东财反爬致部分标的中午停更、盘中累计失真，回退妙想全天口径。ETF：妙想「今日主力」实测常返回旧值（同一标的午间/收盘数值一字不差），故本地快照 **≥14:00 即优先采用** |
 | 近5日累计 / 连续流入天数 | 妙想 | — | 本地无历史资金流（`push2his` 被 IP 封锁） |
 | ETF 净申赎 | 本地 `data/etf_share.duckdb`（份额变化，份） | 妙想周级「基金份额变化」（亿份，区间聚合） | 沪市（51/52/56/58）官方精确日期；深市（15/16/18）`fund.szse.cn` 快照、T+1 推断日期（标注「深快照」）；深市快照不足两日时回退妙想周级（标注「妙想周」）。**勿用妙想「净申购额估算值」（失真）**。先跑 `py tools/sync_etf_share.py daily` 落库 |
 | 技术面（均线/RSI/MACD/KDJ/箱体/阶段） | 本地 `data/market.duckdb` 日K | 新浪 | `fetch_daily_local_first` |

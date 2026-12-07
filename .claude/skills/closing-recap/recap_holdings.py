@@ -185,13 +185,17 @@ def load_holdings(path):
 
 def _local_close_drift(code):
     """本地收盘快照：state/close_drift_latest.json（close-drift skill 收盘后落库）。
+    仅当 trade_date 是今天才采用（否则是把上一交易日收盘当今日）。
     返回 (收盘价 c1500, 收盘涨跌幅 day_pct%)，未命中返回 (None, None)。"""
     p = _ROOT / "state" / "close_drift_latest.json"
     if not p.exists():
         return None, None
     try:
         import json
-        row = (json.loads(p.read_text(encoding="utf-8")).get("rows") or {}).get(code)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if str(data.get("trade_date") or "") != date.today().strftime("%Y-%m-%d"):
+            return None, None
+        row = (data.get("rows") or {}).get(code)
         if not row:
             return None, None
         return row.get("c1500"), row.get("day_pct")
@@ -201,7 +205,8 @@ def _local_close_drift(code):
 
 def _local_flow_last(code):
     """本地当日资金流最后一条快照：data/fund_flow_intraday.duckdb（东财源）。
-    返回 dict（main_net/…/price/change_pct/ts/source），未命中返回 None。
+    只取今天的记录（避免把上一交易日数据当今日）；返回 dict
+    （main_net/…/price/change_pct/ts/source），未命中返回 None。
     注意是盘中累计到某时刻（盯盘线程最后落库），非全天口径。"""
     try:
         import duckdb
@@ -210,8 +215,9 @@ def _local_flow_last(code):
             row = con.execute(
                 "SELECT main_net, super_large_net, large_net, medium_net, small_net, "
                 "price, change_pct, pre_close, ts, source "
-                "FROM fund_flow_intraday WHERE code = ? ORDER BY ts DESC LIMIT 1",
-                [code],
+                "FROM fund_flow_intraday WHERE code = ? AND CAST(ts AS DATE) = ? "
+                "ORDER BY ts DESC LIMIT 1",
+                [code, date.today()],
             ).fetchone()
         finally:
             con.close()
@@ -224,15 +230,52 @@ def _local_flow_last(code):
         return None
 
 
-def _today_snapshot(mx, code, name):
-    """今日收盘价 + 涨跌幅：本地 close_drift(真收盘) → 本地资金流快照(盘中) → 妙想。
-    返回 (price, chg, source)。"""
+def _tencent_snapshot(code, market):
+    """腾讯行情兜底（close_drift / 本地资金流缺价时，尤其北交所 92xxxx）。
+
+    北交所在 close_drift 与 fund_flow_intraday 里都没有价格列，妙想又会返回上一交易日
+    旧值，故补一条腾讯实时行情。仅在返回日期为今天时采用；15:00 前取到的标注为盘中。
+    返回 (price, chg, source)，失败返回 (None, None, None)。
+    """
+    prefix = {"SH": "sh", "SZ": "sz", "BJ": "bj", "HK": "hk"}.get((market or "").upper())
+    if not prefix:
+        return None, None, None
+    try:
+        import requests
+        url = f"https://qt.gtimg.cn/q={prefix}{code}"
+        resp = requests.get(url, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://stockapp.finance.qq.com/",
+        }, timeout=8)
+        resp.encoding = "gbk"
+        m = re.search(r'="(.*)"', resp.text, re.S)
+        if not m:
+            return None, None, None
+        parts = m.group(1).split("~")
+        if len(parts) < 33:
+            return None, None, None
+        stamp = parts[30]  # 例：20261207151152
+        if not stamp.startswith(date.today().strftime("%Y%m%d")):
+            return None, None, None
+        price = float(parts[3])
+        chg = float(parts[32])
+        return price, chg, ("tencent" if stamp[8:12] >= "1500" else "tencent_intraday")
+    except Exception:
+        return None, None, None
+
+
+def _today_snapshot(mx, code, name, market):
+    """今日收盘价 + 涨跌幅：本地 close_drift(真收盘) → 本地资金流快照(盘中)
+    → 腾讯行情(北交所等缺价兜底) → 妙想。返回 (price, chg, source)。"""
     price, chg = _local_close_drift(code)
     if price is not None and chg is not None:
         return price, chg, "close_drift"
     fl = _local_flow_last(code)
     if fl and fl.get("price") is not None and fl.get("change_pct") is not None:
         return fl["price"], fl["change_pct"], "fundflow"
+    price, chg, src = _tencent_snapshot(code, market)
+    if price is not None and chg is not None:
+        return price, chg, src
     tables = mx.query_structured(f"{code} {name} 最新价 涨跌幅".strip())
     price = _first_val(tables, "最新价", "收盘价")
     chg = _first_val(tables, "涨跌幅")
@@ -455,7 +498,7 @@ def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage
     kind = "ETF" if is_etf else board
     price_s = _fmt_price(price) if price is not None else "  --"
     chg_s = f" ({chg:+.2f}%)" if chg is not None else ""
-    if snap_src == "fundflow":
+    if snap_src in ("fundflow", "tencent_intraday"):
         chg_s += "·盘中"
     print(f"{it['name']} {it['code']} | {kind} | {hold} | 收 {price_s}{chg_s}")
 
@@ -570,7 +613,7 @@ def main():
         is_etf = _is_etf(code)
         board = _board_desc(code)
 
-        price, chg, snap_src = _today_snapshot(mx, code, name)
+        price, chg, snap_src = _today_snapshot(mx, code, name, market)
 
         klines = _fetch_klines(code, market, 60)
         ts = box = stage = None
@@ -594,8 +637,11 @@ def main():
         local_main = None
         if local_flow and local_flow.get("main_net") is not None:
             _ts = local_flow.get("ts")
-            # 收盘复盘口径：本地快照须覆盖到尾盘（≥14:45），否则盘中累计失真（东财反爬致部分标的中午停更），回退妙想全天口径
-            if _ts is not None and _ts.hour * 60 + _ts.minute >= 14 * 60 + 45:
+            # 个股：本地快照须覆盖到尾盘（≥14:45），否则盘中累计失真（东财反爬致部分标的中午停更）。
+            # ETF：妙想「今日主力」实测常返回旧值（同一标的午间/收盘数值一字不差），
+            #      故本地东财快照只要 ≥14:00 就优先采用，不因未到 14:45 而退回旧值。
+            cutoff = 14 * 60 if is_etf else 14 * 60 + 45
+            if _ts is not None and _ts.hour * 60 + _ts.minute >= cutoff:
                 local_main = local_flow["main_net"]
         # 资金流（个股/ETF 分口径）
         if is_etf:

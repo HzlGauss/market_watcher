@@ -72,6 +72,9 @@ Thumbs.db
 
 # Project specific
 state/*.json
+state/*.jsonl
+state/*.txt
+state/*.csv
 data/
 monitoring_briefs/*.md
 investment_reports/*.md
@@ -83,6 +86,7 @@ analysis_reports/*.md
 # Backtest artifacts (K-line cache + result outputs)
 .claude/skills/*/_klines_cache_*.json
 .claude/skills/*/backtest_result.json
+.claude/skills/*/backtest_*_result.json
 
 # Claude Code local settings (machine-specific)
 .claude/settings.local.json
