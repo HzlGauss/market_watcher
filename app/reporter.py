@@ -695,7 +695,11 @@ def _call_llm(prompt: str, config: Config, role: str = "analyst", temperature: f
         max_tokens: Max tokens for response
         timeout: Request timeout in seconds
     """
-    if not config.llm_enabled or not config.deepseek_key:
+    if not config.report_llm_enabled:
+        log.warning("报告 AI 分析未启用（投资报告.AI分析=false），跳过 LLM 调用")
+        return None
+    if not config.deepseek_key:
+        log.warning("报告 AI 分析已启用但缺少 DEEPSEEK_API_KEY，跳过 LLM 调用")
         return None
 
     try:

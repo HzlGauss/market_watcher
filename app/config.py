@@ -147,6 +147,9 @@ class Config:
         if self._raw.get("大模型分析", {}).get("启用", False) and not self.deepseek_key:
             warnings.append("大模型分析已启用但未配置 DEEPSEEK_API_KEY")
 
+        if self.report_llm_enabled and not self.deepseek_key:
+            warnings.append("投资报告 AI 分析已启用但未配置 DEEPSEEK_API_KEY")
+
         if self._raw.get("推送通知", {}).get("启用", False) and not self.sct_sendkey:
             warnings.append("推送通知已启用但未配置 SCT_SENDKEY")
 
@@ -363,6 +366,17 @@ class Config:
     def llm_enabled(self) -> bool:
         """是否启用大模型分析"""
         return self._raw.get("大模型分析", {}).get("启用", False)
+
+    @property
+    def report_llm_enabled(self) -> bool:
+        """投资报告是否启用 AI 分析（与盯盘异动/选股的全局开关解耦）。
+
+        「投资报告.AI分析」未配置时回退到全局「大模型分析.启用」，保持旧行为。
+        """
+        report_cfg = self._raw.get("投资报告", {})
+        if "AI分析" in report_cfg:
+            return bool(report_cfg.get("AI分析"))
+        return self.llm_enabled
 
     @property
     def llm_trigger(self) -> str:
