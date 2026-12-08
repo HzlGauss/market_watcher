@@ -3,10 +3,12 @@
 
 三条数据来源与可靠性（均已实测校准）：
 
-- 折溢价：**同花顺官方单位净值（批量，免费）** vs 收盘价。全市场用新浪批量行情价，
-  持仓用本地 data/etf_kline.duckdb 收盘价（与净值同日时精确，实测 510500 = -0.0884%
-  与妙想完全一致）。口径为**盘后**：只有当日净值发布后（约 22:00 稳妥）才同日可比；
-  盘中净值是 T-1、价是当日，混算会失真，故本工具只作盘后参考。
+- 折溢价：**同花顺官方单位净值（批量，免费）** vs 收盘价。全市场用腾讯批量行情价
+  （带行情日期，全天可用；新浪 fund_etf_category_sina 非交易时段会大面积返回 0 价，
+  实测只出 8 只，不可作全市场价源），持仓用本地 data/etf_kline.duckdb 收盘价。
+  **只比对同一交易日的价与净值**：QDII 等净值滞后（如纳指 ETF 净值 T-2）的标的直接
+  跳过，否则拿 12-07 价除 12-04 净值会虚增十几个点的假溢价。口径为**盘后**：只有当日
+  净值发布后（约 22:00 稳妥）才同日可比；盘中净值是 T-1、价是当日，混算会失真。
 - 估值分位：ETF 无自身 PE/PB，本质是**跟踪指数**的估值分位，走妙想（本地 impossible——
   market.duckdb 的指数行是股票代码撞车，非真指数）。同一指数多只 ETF 共用缓存。
 - 五档资金流：ETF 走妙想 query「超大单/大单/中单/小单净流入」，主力=超大单+大单合成。
@@ -118,27 +120,52 @@ def _load_ths_nav() -> dict:
     return out
 
 
-def _load_sina_price() -> dict:
-    """新浪全市场 ETF 批量行情价：{code: price}。失败返回 {}。"""
+def _market_prefix(code: str) -> str:
+    if not code:
+        return ""
+    if code.startswith("5"):
+        return "sh"
+    if code.startswith("1"):
+        return "sz"
+    if code[0] in "489":
+        return "bj"
+    return ""
+
+
+def _load_realtime_price(codes) -> dict:
+    """腾讯批量行情：{code: (price, volume, ts)}。失败返回 {}。
+
+    收盘后返回当日收盘价，盘前/夜间返回上一交易日收盘价。volume=成交量(手)，
+    用于判断「价是否属于当日」：盘前 volume=0（价是上一交易日收盘），盘中/盘后 >0。
+    ts 为行情时间戳 YYYYMMDDHHMMSS（字段 30）。1700+ 只 ETF 约 30 秒。
+    """
     try:
-        import akshare as ak
+        import requests
+        from time import sleep
     except Exception:
         return {}
-    try:
-        df = ak.fund_etf_category_sina(symbol="ETF基金")
-    except Exception as e:
-        print(f"❌ 新浪 ETF 行情获取失败: {type(e).__name__} {e}")
-        return {}
-    out = {}
-    for _, r in df.iterrows():
-        code = str(r.get("代码", "") or "").strip()
-        for p in ("sh", "sz", "bj"):
-            if code.startswith(p):
-                code = code[len(p):]
-                break
-        price = _f(r.get("最新价"))
-        if code and price and price > 0:
-            out[code] = price
+    full = [p + c for c in codes if (p := _market_prefix(c))]
+    out: dict = {}
+    for i in range(0, len(full), 100):
+        try:
+            resp = requests.get(
+                "https://qt.gtimg.cn/q=" + ",".join(full[i:i + 100]), timeout=10
+            )
+            resp.encoding = "gbk"
+        except Exception:
+            continue
+        for line in resp.text.split(";"):
+            if "~" not in line:
+                continue
+            f = line.split("~")
+            if len(f) < 31:
+                continue
+            code, price, ts = f[2].strip(), _f(f[3]), f[30].strip()
+            vol = _f(f[6]) or 0.0
+            if not code or price is None or price <= 0:
+                continue
+            out[code] = (price, vol, ts[:8])
+        sleep(0.05)
     return out
 
 
@@ -367,12 +394,12 @@ def _local_close(code: str, market: str):
 
 def cmd_sync(top: int = 10) -> int:
     print("=" * 80)
-    print("全市场 ETF 折溢价落库（同花顺官方净值 × 新浪行情价 · 盘后口径）")
+    print("全市场 ETF 折溢价落库（同花顺官方净值 × 腾讯行情价 · 盘后口径）")
     print("=" * 80)
     nav_map = _load_ths_nav()
     if not nav_map:
         return 1
-    price_map = _load_sina_price()
+    price_map = _load_realtime_price(nav_map.keys())
     if not price_map:
         return 1
 
@@ -384,13 +411,22 @@ def cmd_sync(top: int = 10) -> int:
         print("❌ 未能确定净值日期")
         return 1
 
-    rows, matched, skipped_money = [], 0, 0
+    # 行情所属交易日：有成交量=当日；盘前全无成交=上一交易日收盘价（与净值同批次）
+    traded_ts = [v[2] for v in price_map.values() if v[1] > 0 and v[2]]
+    price_session = Counter(traded_ts).most_common(1)[0][0] if traded_ts else nav_date
+
+    rows, matched, skipped_money, skipped_stale = [], 0, 0, 0
     for code, info in nav_map.items():
         if _is_money_etf(info["name"]):
             skipped_money += 1
             continue
-        price = price_map.get(code)
+        price, _vol, _ts = price_map.get(code, (None, 0.0, ""))
         if price is None:
+            continue
+        # 价与净值必须同一交易日（QDII 净值滞后 T-2，混比会虚增溢价；
+        # 盘中行情是当日、净值是 T-1，同样会失真）
+        if info["date"] and info["date"] != price_session:
+            skipped_stale += 1
             continue
         prem = _premium_pct(price, info["nav"])
         if prem is None:
@@ -403,7 +439,11 @@ def cmd_sync(top: int = 10) -> int:
         rows.append((code, nav_date, info["name"], price, info["nav"], round(prem, 4)))
 
     print(f"  净值批次 {len(nav_map)} 只 × 行情批次 {len(price_map)} 只 → 匹配 {matched} 只"
-          f"（净值日 {nav_date}，已剔除货币/口径异常 {skipped_money} 只）")
+          f"（净值日 {nav_date} / 行情日 {price_session}；剔除货币/口径异常 {skipped_money} 只、"
+          f"净值与行情非同日 {skipped_stale} 只）")
+    if not rows:
+        print("  ❌ 无同日可比的价/净值：当日净值多半尚未发布，请盘后约 22:00 再跑。")
+        return 0
     ok = _write_premium(rows)
     if ok:
         print(f"  ✅ 已落库 data/etf_premium.duckdb（{len(rows)} 行）")
@@ -425,8 +465,16 @@ def cmd_sync(top: int = 10) -> int:
                   + _pad(f"{prem:+.2f}%", 9, True))
 
     n = max(1, top)
-    _show(f"折价最深 TOP{n}（可关注溢价回归/套利，注意流动性）", ranked[:n])
-    _show(f"溢价最高 TOP{n}（追高需谨慎）", list(reversed(ranked[-n:])))
+    disc = [r for r in ranked if r[5] < 0]
+    prem = [r for r in ranked if r[5] > 0]
+    if disc:
+        _show(f"折价最深 TOP{min(n, len(disc))}（可关注溢价回归/套利，注意流动性）", disc[:n])
+    else:
+        print(f"\n  折价最深：当前无折价 ETF（全市场最小折溢价 {ranked[0][5]:+.2f}%）")
+    if prem:
+        _show(f"溢价最高 TOP{min(n, len(prem))}（追高需谨慎）", list(reversed(prem[-n:])))
+    else:
+        print(f"\n  溢价最高：当前无溢价 ETF（全市场最大折溢价 {ranked[-1][5]:+.2f}%）")
 
     big = [r for r in ranked if abs(r[5]) >= 1.0]
     print(f"\n  |折溢价|≥1% 的 ETF 共 {len(big)} 只（>1% 通常有套利/回归空间，但需看流动性/申赎状态）")
