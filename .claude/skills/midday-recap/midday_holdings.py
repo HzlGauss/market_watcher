@@ -274,6 +274,11 @@ def _print_block(it, board, is_etf, q, klines, ts, box, stage, flow, pos_sig, t0
                 line += " ⚠️价涨主力出货"
         print(line)
 
+    pers = flow.get("persistence")
+    pers_txt = CR._fmt_flow_persistence(pers) if pers else ""
+    if pers_txt:
+        print(f"  资金持续性: {pers_txt}")
+
     # 下午操作（加减仓 + 做T）
     if pos_sig is not None:
         sugg = ""
@@ -377,7 +382,11 @@ def main():
         main_src, main_ts = "妙想", None
         if local_flow and local_flow.get("main_net") is not None:
             _ts = _ts_datetime(local_flow.get("ts"))
-            if _ts is not None and _ts.date() == date.today() and _ts.hour * 60 + _ts.minute >= _MORNING_FLOW_GATE_MIN:
+            # ETF 妙想「今日主力」是旧值（与本地东财序列矛盾），本地只要有当日快照就用；
+            # 个股仍要求覆盖到 11:15 之后，避免用早盘半截当「上午累计」。
+            if _ts is not None and _ts.date() == date.today() and (
+                is_etf or _ts.hour * 60 + _ts.minute >= _MORNING_FLOW_GATE_MIN
+            ):
                 local_main = local_flow["main_net"]
                 main_src, main_ts = "本地", _ts
 
@@ -409,6 +418,9 @@ def main():
                     "main_src": main_src, "main_ts": main_ts}
             main_inflow_1d = today_main / 1e8 if today_main is not None else None
             main_inflow_5d = cum5 / 1e8 if cum5 else None
+
+        # 资金持续性 + 日内转向（本地逐日/逐笔序列，个股与 ETF 通用）
+        flow["persistence"] = CR._flow_persistence(CR._local_flow_daily(code))
 
         # 阶段定位（含资金轴）
         if klines and ts:

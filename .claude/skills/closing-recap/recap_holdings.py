@@ -13,7 +13,7 @@ import csv
 import re
 import sys
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 # 强制 UTF-8 输出，避免 Windows 控制台中文乱码
@@ -269,6 +269,91 @@ def _local_flow_last(code):
         return dict(zip(cols, row))
     except Exception:
         return None
+
+
+def _local_flow_daily(code, days=6):
+    """本地资金流逐日序列（fund_flow_intraday，东财源）：每个交易日首/末快照 main_net。
+
+    返回按日期升序的 list[dict]（最多 `days` 个交易日）：
+    {date, n, first_ts, last_ts, first_main, last_main, last_chg}。
+    用于「资金持续性」（连流入/流出天数、近N日正日占比）与「日内转向」
+    （当日首个快照 → 最新快照是否翻向、摆动幅度）。注意当日最后一笔是
+    盘中累计到该时刻，非全天口径。"""
+    try:
+        import duckdb
+        con = duckdb.connect(str(_ROOT / "data" / "fund_flow_intraday.duckdb"), read_only=True)
+        try:
+            rows = con.execute(
+                "SELECT CAST(ts AS DATE) AS d, COUNT(*) AS n, MIN(ts) AS t0, MAX(ts) AS t1, "
+                "arg_min(main_net, ts) AS f, arg_max(main_net, ts) AS l, "
+                "arg_max(change_pct, ts) AS chg "
+                "FROM fund_flow_intraday "
+                "WHERE code = ? AND CAST(ts AS DATE) >= ? "
+                "GROUP BY 1 ORDER BY 1",
+                [code, date.today() - timedelta(days=days * 2 + 4)],
+            ).fetchall()
+        finally:
+            con.close()
+        cols = ("date", "n", "first_ts", "last_ts", "first_main", "last_main", "last_chg")
+        out = [dict(zip(cols, r)) for r in rows]
+        return out[-days:]
+    except Exception:
+        return []
+
+
+def _flow_persistence(daily):
+    """从逐日资金流序列提炼「持续性 + 转向」指标。
+
+    pos_days/n：近 N 日（日末快照）主力净流入为正的天数；
+    consec/sign：截至最新一日连续同向天数（含当日盘中，provisional=True）；
+    today_turn：当日首→末快照的转向（turned=符号翻转，swing=摆动额）。"""
+    if not daily:
+        return {}
+    n = len(daily)
+    pos_days = sum(1 for r in daily if (r.get("last_main") or 0) > 0)
+    consec = sign = 0
+    for r in reversed(daily):
+        v = r.get("last_main") or 0
+        s = 1 if v > 0 else (-1 if v < 0 else 0)
+        if s == 0:
+            break
+        if sign == 0:
+            sign, consec = s, 1
+        elif s == sign:
+            consec += 1
+        else:
+            break
+    today = daily[-1] if daily and daily[-1].get("date") == date.today() else None
+    provisional = today is not None
+    turn = None
+    if today and today.get("first_main") is not None and today.get("last_main") is not None:
+        f, l = today["first_main"], today["last_main"]
+        turn = {"first": f, "last": l, "swing": l - f,
+                "turned": (f < 0 < l) or (f > 0 > l),
+                "t0": today.get("first_ts"), "t1": today.get("last_ts"),
+                "chg": today.get("last_chg")}
+    return {"pos_days": pos_days, "n": n, "consec": consec, "sign": sign,
+            "provisional": provisional, "today_turn": turn, "daily": daily}
+
+
+def _fmt_flow_persistence(p):
+    """把持续性与转向渲染成一行中文（供复盘块打印）。"""
+    if not p or not p.get("n"):
+        return ""
+    parts = [f"近{p['n']}日 {p['pos_days']}/{p['n']}日净流入"]
+    if p.get("consec") and p.get("sign"):
+        parts.append(f"连{'流入' if p['sign'] == 1 else '流出'}{p['consec']}日"
+                     + ("(含盘中)" if p.get("provisional") else ""))
+    t = p.get("today_turn")
+    if t:
+        if t["turned"]:
+            parts.append(f"日内转向 {_fmt_amt(t['first'])}→{_fmt_amt(t['last'])}"
+                         f"（{t['t0']:%H:%M}→{t['t1']:%H:%M}）")
+        elif abs(t["swing"]) >= 1e7:
+            parts.append(f"日内{'走强' if t['swing'] > 0 else '走弱'}"
+                         f" {_fmt_amt(t['first'])}→{_fmt_amt(t['last'])}"
+                         f"（{t['t0']:%H:%M}→{t['t1']:%H:%M}）")
+    return " | ".join(parts)
 
 
 def _tencent_snapshot(code, market):
