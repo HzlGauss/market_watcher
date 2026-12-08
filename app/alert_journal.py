@@ -1,0 +1,261 @@
+"""盘中信号日志：把容易被滚动刷屏冲掉的提醒落到本地，供事后查询/复盘。
+
+记录到 ``state/intraday_alerts.jsonl``（append-only，按天累积）：
+
+- 资金流转向（主力净流入符号翻转）
+- 峰谷折返（自日内高点回落 / 低点回流）
+- 量价背离（拉升出货 / 打压吸筹）
+- 加减仓（日K周期阶段信号，盯盘线程与 scan_position 共用）
+
+同一 (代码, 类别, 方向) 在 dedup_sec 内只记一次，避免同一信号每轮扫描刷屏。
+查询走 ``.claude/skills/intraday-alerts/query_intraday_alerts.py``。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from app.utils import log
+
+_STATE_DIR = Path(__file__).resolve().parent.parent / "state"
+_JOURNAL = _STATE_DIR / "intraday_alerts.jsonl"
+
+_lock = threading.Lock()
+# (code, category, direction) -> 最近一次 event_ts，用于节流
+_recent: dict[tuple[str, str, str], float] = {}
+_recent_date = ""
+
+_DEFAULT_DEDUP_SEC = 300.0
+
+
+def _date_of(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+
+def _load_recent(date: str) -> None:
+    """加载当日已落库事件的最近时间戳，供跨进程（如 scan_position）节流。"""
+    global _recent, _recent_date
+    _recent = {}
+    _recent_date = date
+    if not _JOURNAL.exists():
+        return
+    try:
+        with open(_JOURNAL, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if rec.get("date") != date:
+                    continue
+                key = (rec.get("code", ""), rec.get("category", ""), rec.get("direction", ""))
+                ts = rec.get("event_ts")
+                if isinstance(ts, (int, float)):
+                    _recent[key] = max(_recent.get(key, 0.0), float(ts))
+    except Exception as e:
+        log.debug(f"读取盘中信号日志失败: {e}")
+
+
+def record(
+    code: str,
+    name: str,
+    category: str,
+    direction: str,
+    message: str,
+    *,
+    price: Optional[float] = None,
+    change_pct: Optional[float] = None,
+    main_net: Optional[float] = None,
+    main_pct: Optional[float] = None,
+    amount: Optional[float] = None,
+    extra: Optional[dict] = None,
+    dedup_sec: float = _DEFAULT_DEDUP_SEC,
+) -> bool:
+    """记录一条盘中信号。被节流跳过时返回 False。
+
+    Args:
+        category: 资金流转向 / 峰谷折返 / 量价背离 / 加减仓
+        direction: bull（偏多/加仓） / bear（偏空/减仓）
+        extra: 类别相关的附加字段（如加减仓的挂单区间、阶段、置信度）
+    """
+    now = time.time()
+    date = _date_of(now)
+    key = (code, category, direction)
+    global _recent_date
+    with _lock:
+        if _recent_date != date:
+            _load_recent(date)
+        if dedup_sec > 0 and now - _recent.get(key, 0.0) < dedup_sec:
+            return False
+        _recent[key] = now
+
+        rec = {
+            "event_ts": round(now, 3),
+            "date": date,
+            "time": datetime.fromtimestamp(now).strftime("%H:%M:%S"),
+            "code": code,
+            "name": name,
+            "category": category,
+            "direction": direction,
+            "message": message,
+        }
+        if price is not None:
+            rec["price"] = round(price, 4)
+        if change_pct is not None:
+            rec["change_pct"] = round(change_pct, 3)
+        if main_net is not None:
+            rec["main_net"] = round(main_net, 2)
+        if main_pct is not None:
+            rec["main_pct"] = round(main_pct, 3)
+        if amount is not None:
+            rec["amount"] = round(amount, 2)
+        if extra:
+            rec["extra"] = extra
+
+        try:
+            _STATE_DIR.mkdir(parents=True, exist_ok=True)
+            with open(_JOURNAL, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception as e:
+            log.warning(f"写盘中信号日志失败: {e}")
+            return False
+    return True
+
+
+def _norm_time(t: object) -> str:
+    """'9:35' / '09:35:12' → '09:35:00' / '09:35:12'，便于字符串比较。"""
+    try:
+        parts = [int(x) for x in str(t).split(":")]
+    except (TypeError, ValueError):
+        return "99:99:99"
+    while len(parts) < 3:
+        parts.append(0)
+    return f"{parts[0]:02d}:{parts[1]:02d}:{parts[2]:02d}"
+
+
+def load_day(
+    date_str: str,
+    *,
+    codes: Optional[set[str]] = None,
+    since: Optional[str] = None,
+    until: Optional[str] = None,
+) -> list[dict]:
+    """读某日盘中信号日志，按时间升序返回。
+
+    Args:
+        codes: 只保留这些代码（如复盘的重点持仓）；None 表示不过滤。
+        since / until: 'HH:MM[:SS]' 时间窗（含边界），用于午间看上午、收盘看全天。
+    """
+    if not _JOURNAL.exists():
+        return []
+    lo = _norm_time(since) if since else ""
+    hi = _norm_time(until) if until else "99:99:99"
+    out = []
+    try:
+        with open(_JOURNAL, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if rec.get("date") != date_str:
+                    continue
+                if codes is not None and rec.get("code") not in codes:
+                    continue
+                t = _norm_time(rec.get("time", ""))
+                if t < lo or t > hi:
+                    continue
+                rec["_time"] = t
+                out.append(rec)
+    except Exception as e:
+        log.debug(f"读取盘中信号日志失败: {e}")
+        return []
+    out.sort(key=lambda r: r.get("event_ts") or 0)
+    return out
+
+
+def record_alerts(alerts, quote_map: dict) -> int:
+    """把 analyzer 产出的高优先级资金流事件落库（转向/峰谷折返/量价背离）。
+
+    Alert.journal_events 由 app/analyzer.py 填充，形如
+    ``{"category": "资金流转向", "direction": "bull", "message": "..."}``。
+    返回实际写入条数。
+    """
+    written = 0
+    for a in alerts or []:
+        events = getattr(a, "journal_events", None) or []
+        if not events:
+            continue
+        q = quote_map.get(a.code)
+        main_net = getattr(q, "main_net_inflow", None) if q else None
+        amount = getattr(q, "amount", None) if q else None
+        main_pct = (main_net / amount * 100) if (main_net is not None and amount) else None
+        for ev in events:
+            ok = record(
+                a.code,
+                a.name,
+                ev.get("category", "资金流异动"),
+                ev.get("direction", ""),
+                ev.get("message", ""),
+                price=getattr(q, "price", None) if q else None,
+                change_pct=getattr(q, "change_pct", None) if q else None,
+                main_net=main_net,
+                main_pct=main_pct,
+                amount=amount,
+                dedup_sec=_DEFAULT_DEDUP_SEC,
+            )
+            written += 1 if ok else 0
+    return written
+
+
+def record_position_signals(signals, dedup_sec: float = 1800.0) -> int:
+    """把加减仓信号（PositionSignal）落库。返回实际写入条数。"""
+    written = 0
+    for s in signals or []:
+        is_add = getattr(s, "action", "") == "add"
+        direction = "bull" if is_add else "bear"
+        side = "加仓" if is_add else "减仓"
+        parts = [f"{getattr(s, 'action_label', side)}  阶段[{getattr(s, 'stage', '')}]",
+                 f"现价 {float(getattr(s, 'price', 0) or 0):.2f}",
+                 f"置信{getattr(s, 'confidence_label', '')}({getattr(s, 'confidence', '')}%)"]
+        low = getattr(s, "suggested_low", 0) or 0
+        high = getattr(s, "suggested_high", 0) or 0
+        sugg = getattr(s, "suggested_price", 0) or 0
+        if high > low > 0:
+            parts.append(f"建议{side}挂单区间 {low:.2f}~{high:.2f}")
+        elif sugg > 0:
+            parts.append(f"建议{side}挂单价 {sugg:.2f}")
+        reasons = getattr(s, "reasons", None) or []
+        if reasons:
+            parts.append("；".join(str(r) for r in reasons[:3]))
+        ok = record(
+            s.code,
+            s.name,
+            "加减仓",
+            direction,
+            "  ".join(parts),
+            price=getattr(s, "price", None),
+            extra={
+                "action": getattr(s, "action", ""),
+                "stage": getattr(s, "stage", ""),
+                "confidence": getattr(s, "confidence", None),
+                "suggested_price": sugg,
+                "suggested_low": low,
+                "suggested_high": high,
+                "regime": getattr(s, "regime", ""),
+            },
+            dedup_sec=dedup_sec,
+        )
+        written += 1 if ok else 0
+    return written

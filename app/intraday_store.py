@@ -111,12 +111,14 @@ def snapshot_from_detail(detail) -> dict:
 
 
 def latest_snapshot(code: str, source: Optional[str] = None,
-                    exclude_main: Optional[float] = None) -> Optional[dict]:
+                    exclude_main: Optional[float] = None,
+                    today_only: bool = False) -> Optional[dict]:
     """读某代码最近一条资金流快照（进程重启首轮扫描的内存兜底）。
 
     指定 source 时只取同源（东财/妙想口径不一致，不跨源比较）。duckdb 缺失或无记录返回 None。
     exclude_main 给定时，跳过 main_net 与其相等的最新快照（即本次扫描刚由后台
     write_snapshot 写入的自身快照），从而拿到「上一次」真实快照、算出有意义的增量。
+    today_only=True 时只取今日快照，避免拿昨日收盘快照算出隔夜伪增量/伪转向。
     """
     try:
         with _lock:
@@ -125,17 +127,22 @@ def latest_snapshot(code: str, source: Optional[str] = None,
                 _ensure_schema(con)
                 cols = "main_net, super_large_net, large_net, medium_net, small_net, source"
                 limit = 3 if exclude_main is not None else 1
+                day_filter = ""
+                params: list = []
+                if today_only:
+                    day_filter = " AND ts >= ?"
+                    params.append(datetime.now().replace(hour=0, minute=0, second=0, microsecond=0))
                 if source:
                     rows = con.execute(
                         f"SELECT {cols} FROM fund_flow_intraday "
-                        "WHERE code = ? AND source = ? ORDER BY ts DESC LIMIT ?",
-                        [code, source, limit],
+                        "WHERE code = ? AND source = ?" + day_filter + " ORDER BY ts DESC LIMIT ?",
+                        [code, source, *params, limit],
                     ).fetchall()
                 else:
                     rows = con.execute(
                         f"SELECT {cols} FROM fund_flow_intraday "
-                        "WHERE code = ? ORDER BY ts DESC LIMIT ?",
-                        [code, limit],
+                        "WHERE code = ?" + day_filter + " ORDER BY ts DESC LIMIT ?",
+                        [code, *params, limit],
                     ).fetchall()
                 for r in rows:
                     if exclude_main is not None and r[0] == exclude_main:

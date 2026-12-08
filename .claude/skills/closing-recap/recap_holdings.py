@@ -123,6 +123,47 @@ def _fmt_shares(v):
     return f"{v:+.0f}份"
 
 
+def print_intraday_alerts(codes, *, title="今日盘中信号提醒", until=None, max_items=25):
+    """打印当日盘中信号日志（资金流转向/峰谷折返/量价背离/加减仓）。
+
+    这些提醒原本只在盯盘控制台滚动打印、很快被冲掉；现在从
+    state/intraday_alerts.jsonl 回读，纳入午间/收盘复盘。
+    """
+    try:
+        from app.alert_journal import load_day
+        rows = load_day(date.today().isoformat(), codes=set(codes or []), until=until)
+    except Exception as e:
+        print(f"\n【{title}】读取失败：{e}\n")
+        return
+
+    print("=" * 60)
+    print(f"【{title}】")
+    print("=" * 60)
+    if not rows:
+        print("  本时段暂无资金流转向/峰谷折返/量价背离/加减仓记录")
+        print()
+        return
+
+    by_cat: dict[str, int] = {}
+    bull = bear = 0
+    for r in rows:
+        by_cat[r.get("category", "其他")] = by_cat.get(r.get("category", "其他"), 0) + 1
+        if r.get("direction") == "bull":
+            bull += 1
+        elif r.get("direction") == "bear":
+            bear += 1
+    print(f"  共 {len(rows)} 条 · " + " · ".join(f"{k} {v}" for k, v in sorted(by_cat.items()))
+          + f" · 偏多 {bull} / 偏空 {bear}")
+    print("  " + "-" * 56)
+    for r in rows[:max_items]:
+        arrow = "▲" if r.get("direction") == "bull" else ("▼" if r.get("direction") == "bear" else "·")
+        print(f"  {r.get('time', '')} {r.get('code', '')} {r.get('name', '')}"
+              f" [{r.get('category', '')}] {arrow} {r.get('message', '')}")
+    if len(rows) > max_items:
+        print(f"  …另有 {len(rows) - max_items} 条（用 intraday-alerts skill 查全量）")
+    print()
+
+
 def _is_etf(code):
     """按代码前缀识别场内 ETF/LOF（沪 51/56/58、深 15/16/18）。"""
     c = (code or "").strip()
@@ -605,6 +646,9 @@ def main():
     print(f"收盘复盘：holdings.csv show_flow=1 共 {len(items)} 个标的")
     print(f"数据日期：{date.today().strftime('%Y-%m-%d')}（技术面日K基于本地 duckdb，可能不含当日 bar）")
     print()
+
+    # 当日盘中提醒（资金流转向/峰谷折返/量价背离/加减仓），来自本地信号日志
+    print_intraday_alerts([it["code"] for it in items], title="今日盘中信号提醒", until="15:00:59")
 
     summary = []
     for it in items:

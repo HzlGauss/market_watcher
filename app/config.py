@@ -61,6 +61,8 @@ class Config:
     DEFAULT_FLOW_REVERSAL_MIN = 1e7  # 资金流转向最小净额（元），默认 1000 万
     DEFAULT_FLOW_DIVERGE_PCT = 2.0   # 资金背离价格阈值（%）
     DEFAULT_FLOW_REVERSAL_PCT = 2.0  # 资金流转向最小占比（%），主力净流入占成交额低于此值不计转向
+    DEFAULT_FLOW_RETREAT_PCT = 2.0   # 资金流峰谷折返最小占比（%），自日内高点/低点折返不够不计
+    DEFAULT_FLOW_RETREAT_MIN = 1e7   # 资金流峰谷折返最小净额（元），默认 1000 万
     DEFAULT_FLOW_LONG_WINDOW = 20    # 纵向异动历史窗口（交易日数）
     DEFAULT_FLOW_LONG_Z = 2.0        # 纵向异动 z-score 阈值（偏离自身均值多少个标准差）
     DEFAULT_FLOW_LONG_MIN_DAYS = 5   # 纵向异动最少历史天数（冷启动保护）
@@ -307,6 +309,22 @@ class Config:
             "资金流转向最小占比", self.DEFAULT_FLOW_REVERSAL_PCT
         )
         return max(0.0, safe_float(value, self.DEFAULT_FLOW_REVERSAL_PCT))
+
+    @property
+    def flow_retreat_pct(self) -> float:
+        """资金流峰谷折返最小占比（%），自日内高点回落/低点回流不足此值不提醒"""
+        value = self._raw.get("提醒阈值", {}).get(
+            "资金流峰谷折返占比", self.DEFAULT_FLOW_RETREAT_PCT
+        )
+        return max(0.0, safe_float(value, self.DEFAULT_FLOW_RETREAT_PCT))
+
+    @property
+    def flow_retreat_min(self) -> float:
+        """资金流峰谷折返最小净额（元），绝对折返额不足此值不提醒"""
+        value = self._raw.get("提醒阈值", {}).get(
+            "资金流峰谷折返净额", self.DEFAULT_FLOW_RETREAT_MIN
+        )
+        return max(0.0, safe_float(value, self.DEFAULT_FLOW_RETREAT_MIN))
 
     @property
     def flow_longitudinal_window(self) -> int:

@@ -324,6 +324,10 @@ def main():
 
     _print_market_env()
 
+    # 上午盘中提醒（资金流转向/峰谷折返/量价背离/加减仓），来自本地信号日志
+    CR.print_intraday_alerts([it["code"] for it in items],
+                             title="盘中信号提醒（上午）", until="11:30:59")
+
     # 批量拉实时快照（新浪+腾讯），作为上午收盘价 + 加减仓/做T 的输入
     watch = []
     for it in items:

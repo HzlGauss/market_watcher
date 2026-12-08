@@ -240,7 +240,7 @@ def print_flagged_fundflow(quotes: list[Quote], flagged_codes: set[str],
 
     prev_fund_flow = prev_fund_flow or {}
 
-    print(f"\n{Color.BOLD}{Color.CYAN}═══ 重点持仓资金流（5 档 · 括号内=较上次增量） ═══{Color.RESET}")
+    print(f"\n{Color.BOLD}{Color.CYAN}═══ 重点持仓资金流（5 档 · 括号内=较上次增量 · 🔺/🔻=主力转向） ═══{Color.RESET}")
     header = (
         f"{'代码':>8} {'名称':<12} {'来源':>5} "
         f"{'主力净流入(增量)':<18} {'超大单(增量)':<18} {'大单(增量)':<18} "
@@ -283,10 +283,20 @@ def print_flagged_fundflow(quotes: list[Quote], flagged_codes: set[str],
 
         # 增量：与上次快照比，仅当数据源一致时才可比（每档独立算）
         prev = prev_fund_flow.get(q.code)
+        rev_tag = ""
         if prev is not None and prev.get("source") == ff.source:
             def _d(cur: Optional[float], pv: Optional[float]) -> Optional[float]:
                 return (cur - pv) if (cur is not None and pv is not None) else None
             d_main = _d(ff.main_net, prev.get("main"))
+            # 主力净流入符号反转 = 资金转向：需有足够量级过滤零轴附近抖动
+            prev_main = prev.get("main")
+            if prev_main is not None and ff.main_net is not None and prev_main * ff.main_net < 0:
+                pct = abs(ff.main_net) / q.amount * 100 if q.amount and q.amount > 0 else 0.0
+                if abs(ff.main_net) >= 1e7 or pct >= 1.0:
+                    if ff.main_net > 0:
+                        rev_tag = f"  {Color.BOLD}{Color.RED}🔺 主力转流入{Color.RESET}"
+                    else:
+                        rev_tag = f"  {Color.BOLD}{Color.GREEN}🔻 主力转流出{Color.RESET}"
             d_super = _d(ff.super_large_net, prev.get("super_large"))
             d_large = _d(ff.large_net, prev.get("large"))
             d_medium = _d(ff.medium_net, prev.get("medium"))
@@ -321,7 +331,7 @@ def print_flagged_fundflow(quotes: list[Quote], flagged_codes: set[str],
             f"{_tier(ff.small_net, d_small)} "
             f"{vr_str} {tr_str}"
         )
-        print(f"  {line}")
+        print(f"  {line}{rev_tag}")
     print()
 
 
@@ -388,8 +398,27 @@ def print_alerts(alerts: list[Alert]) -> None:
     for a in alerts:
         msg = " | ".join(a.messages)
         if a.priority:
-            # 高优先级资金流提醒：红色加粗，醒目置顶
-            print(f"  {Color.BOLD}{Color.RED}{a.name}({a.code}){Color.RESET}  →  {Color.BOLD}{Color.RED}{msg}{Color.RESET}")
+            # 高优先级资金流提醒：按方向高亮。转流入=红（做多），转流出=绿（做空），
+            # 其余背离类=黄，统一加粗并置顶，避免「转流出」被红色误读成利好。
+            if a.reversal_dir == "in":
+                color, tag = Color.RED, "🔥 资金流转向·转流入"
+            elif a.reversal_dir == "out":
+                color, tag = Color.GREEN, "🔥 资金流转向·转流出"
+            elif any("自日内高点回落" in m for m in a.messages):
+                color, tag = Color.GREEN, "📉 资金动能衰竭"
+            elif any("自日内低点回流" in m for m in a.messages):
+                color, tag = Color.RED, "📈 资金动能回流"
+            elif any("出货" in m for m in a.messages):
+                color, tag = Color.GREEN, "⚡ 拉升出货"
+            elif any("吸筹" in m for m in a.messages):
+                color, tag = Color.RED, "⚡ 打压吸筹"
+            else:
+                color, tag = Color.YELLOW, "⚡ 资金流异动"
+            print(
+                f"  {Color.BOLD}{color}{tag}{Color.RESET}  "
+                f"{Color.BOLD}{color}{a.name}({a.code}){Color.RESET}  →  "
+                f"{Color.BOLD}{color}{msg}{Color.RESET}"
+            )
         else:
             print(f"  {Color.BOLD}{a.name}({a.code}){Color.RESET}  →  {msg}")
     print()

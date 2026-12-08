@@ -252,6 +252,9 @@ class Alert:
     name: str = ""
     messages: list[str] = field(default_factory=list)
     priority: bool = False  # 是否包含高优先级资金流提醒（转向/背离），推送与展示时排最前
+    reversal_dir: str = ""  # 资金流转方向：in=由流出转流入，out=由流入转流出，""=无
+    # 需要落本地日志的高优先级事件（category/direction/message），供 alert_journal 落库
+    journal_events: list[dict] = field(default_factory=list)
 
     def add_message(self, message: str) -> None:
         """添加异动消息"""

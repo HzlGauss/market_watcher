@@ -394,6 +394,10 @@ def _run_once_new(config: Config, north_fetcher: NorthFlowFetcher, data_pool,
 
     # 重点持仓（show_flow=1）单独列当天资金流 5 档明细表（每档含较上次扫描增量 + 量比/换手率）
     flagged_codes = {h.code for h in config.holdings if h.show_flow == 1}
+    _flow_today = datetime.now().strftime("%Y-%m-%d")
+    if getattr(_run_once_new, "_prev_fund_flow_date", _flow_today) != _flow_today:
+        _run_once_new._prev_fund_flow = {}  # 跨日清空内存快照，避免隔夜对比
+    _run_once_new._prev_fund_flow_date = _flow_today
     _prev_flow = getattr(_run_once_new, "_prev_fund_flow", {})
 
     # 内存快照缺失（进程首轮扫描）时，用 duckdb 最近一条同源快照兜底算增量
@@ -404,7 +408,8 @@ def _run_once_new(config: Config, north_fetcher: NorthFlowFetcher, data_pool,
             continue
         prev = _prev_flow.get(q.code)
         if prev is None:
-            prev = latest_snapshot(q.code, q.fund_flow.source, exclude_main=q.fund_flow.main_net)
+            prev = latest_snapshot(q.code, q.fund_flow.source,
+                                   exclude_main=q.fund_flow.main_net, today_only=True)
         if prev is not None:
             prev_map[q.code] = prev
 
@@ -484,6 +489,10 @@ def _run_once_new(config: Config, north_fetcher: NorthFlowFetcher, data_pool,
     if STATE_PATH.exists():
         try:
             prev_state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            # 跨日状态失效：资金流是当日累计值，隔夜会重置。若沿用昨日收盘值做
+            # 跨扫描对比，开盘首轮会把「昨日净流出→今日累计归零附近」误判成资金转向。
+            if prev_state.get("_date") != datetime.now().strftime("%Y-%m-%d"):
+                prev_state = {}
         except Exception as e:
             log.warning(f"读取状态文件失败: {e}")
 
@@ -618,6 +627,13 @@ def _run_once_new(config: Config, north_fetcher: NorthFlowFetcher, data_pool,
                             north_data=north_data,
                             market_breadth=breadth,
                             flow_history=flow_history)
+
+    # 资金流转折/背离等易被刷屏冲掉的提醒落本地日志（state/intraday_alerts.jsonl）
+    try:
+        from app.alert_journal import record_alerts
+        record_alerts(alerts, quote_map)
+    except Exception as e:
+        log.debug(f"写盘中信号日志失败: {e}")
 
     # 落盘北向资金轨迹（仅当有有效日期，即API成功返回）
     if north_data is not None and getattr(north_data, "date", ""):
@@ -763,7 +779,18 @@ def _run_once_new(config: Config, north_fetcher: NorthFlowFetcher, data_pool,
                     if q.amount and q.amount > 0:
                         entry["flow_pct"] = round(q.main_net_inflow / q.amount * 100, 2)
                         today_flow_pcts[q.code] = entry["flow_pct"]
+                    # 滚动记录日内累计资金流峰值/谷值，供峰谷折返（早于符号翻转的转向）检测。
+                    # 数据源切换时口径不一致，重置峰谷避免跨源比较。
+                    src = q.fund_flow.source if q.fund_flow else None
+                    entry["flow_src"] = src
+                    prev_e = prev_state.get(q.code)
+                    carry = isinstance(prev_e, dict) and prev_e.get("flow_src") == src
+                    pmax = prev_e.get("flow_max") if carry else None
+                    pmin = prev_e.get("flow_min") if carry else None
+                    entry["flow_max"] = max(pmax, q.main_net_inflow) if pmax is not None else q.main_net_inflow
+                    entry["flow_min"] = min(pmin, q.main_net_inflow) if pmin is not None else q.main_net_inflow
                 cur_state[q.code] = entry
+        cur_state["_date"] = today_str  # 标记状态归属日，避免跨日误判资金转向
         STATE_PATH.write_text(json.dumps(cur_state, ensure_ascii=False), encoding="utf-8")
         # 落盘今日主力净流入占成交额%（供次日及以后纵向异动基线使用）
         _update_flow_history(today_str, today_flow_pcts)

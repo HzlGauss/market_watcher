@@ -142,6 +142,14 @@ def main():
         if sig:
             signals.append(sig)
 
+    # 加减仓信号落本地日志（跨扫描节流 30 分钟），供 intraday-alerts skill 查询
+    if signals:
+        try:
+            from app.alert_journal import record_position_signals
+            record_position_signals(signals, dedup_sec=1800)
+        except Exception:
+            pass
+
     if not signals:
         print("  ⚠️ 当前无加减仓信号（持仓均处于主升浪/震荡，或日K数据不足）")
         return 0

@@ -640,6 +640,8 @@ def analyze(
         amp = q.amplitude
         items: list[str] = []
         priority_items: list[str] = []  # 高优先级资金流提醒（转向/背离），展示时排最前
+        reversal_dir = ""  # 主力资金转向方向：in=流入，out=流出（供展示按方向着色）
+        journal_events: list[dict] = []  # 需落本地日志的高优先级事件（转向/折返/背离）
 
         # ---- 涨跌幅异动 ----
         if cp is not None:
@@ -777,11 +779,58 @@ def analyze(
             reversal_pct = config.flow_reversal_pct
             if prev_flow is not None and inflow is not None:
                 if inflow > 0 and prev_flow < 0 and inflow_pct >= reversal_pct:
-                    priority_items.append(f"🔄 主力资金由流出转流入(净{inflow/1e8:.2f}亿,占{inflow_pct:.1f}%)")
+                    msg = f"🔄 主力资金由流出转流入(净{inflow/1e8:.2f}亿,占{inflow_pct:.1f}%)"
+                    priority_items.append(msg)
+                    journal_events.append({"category": "资金流转向", "direction": "bull", "message": msg})
+                    reversal_dir = "in"
                     alert_count += 1
                 elif inflow < 0 and prev_flow > 0 and abs(inflow_pct) >= reversal_pct:
-                    priority_items.append(f"🔄 主力资金由流入转流出(净{inflow/1e8:.2f}亿,占{abs(inflow_pct):.1f}%)")
+                    msg = f"🔄 主力资金由流入转流出(净{inflow/1e8:.2f}亿,占{abs(inflow_pct):.1f}%)"
+                    priority_items.append(msg)
+                    journal_events.append({"category": "资金流转向", "direction": "bear", "message": msg})
+                    reversal_dir = "out"
                     alert_count += 1
+
+            # ---- 峰谷折返预警（早于符号翻转的「转向」信号） ----
+            # 累计资金流仍为正/负，但已自日内高点/低点明显折返，说明流入/流出动能衰竭。
+            # 用 state 里滚动记录的日内 flow_max/flow_min 算折返幅度，按成交额占比过滤；
+            # 仅在「上一轮尚未达标、本轮刚达标」时提醒（带 0.8 滞回），避免连续扫描刷屏。
+            retreat_pct = config.flow_retreat_pct
+            retreat_min = config.flow_retreat_min
+            prev_entry = prev_state.get(q.code)
+            if isinstance(prev_entry, dict) and prev_flow is not None:
+                cur_src = q.fund_flow.source if q.fund_flow else None
+                same_src = prev_entry.get("flow_src") == cur_src
+                prev_max = prev_entry.get("flow_max") if same_src else None
+                prev_min = prev_entry.get("flow_min") if same_src else None
+                if prev_max is not None:
+                    cur_max = max(prev_max, inflow)
+                    prev_dd = (prev_max - prev_flow) / amount * 100
+                    cur_dd = (cur_max - inflow) / amount * 100
+                    if (inflow > 0 and cur_dd >= retreat_pct
+                            and prev_dd < retreat_pct * 0.8
+                            and (cur_max - inflow) >= retreat_min):
+                        msg = (
+                            f"📉 主力流入自日内高点回落(峰{prev_max/1e8:.2f}亿→现{inflow/1e8:.2f}亿,"
+                            f"回落{cur_dd:.1f}%)"
+                        )
+                        priority_items.insert(0, msg)
+                        journal_events.append({"category": "峰谷折返", "direction": "bear", "message": msg})
+                        alert_count += 1
+                if prev_min is not None:
+                    cur_min = min(prev_min, inflow)
+                    prev_rec = (prev_flow - prev_min) / amount * 100
+                    cur_rec = (inflow - cur_min) / amount * 100
+                    if (inflow < 0 and cur_rec >= retreat_pct
+                            and prev_rec < retreat_pct * 0.8
+                            and (inflow - cur_min) >= retreat_min):
+                        msg = (
+                            f"📈 主力流出自日内低点回流(谷{prev_min/1e8:.2f}亿→现{inflow/1e8:.2f}亿,"
+                            f"回流{cur_rec:.1f}%)"
+                        )
+                        priority_items.insert(0, msg)
+                        journal_events.append({"category": "峰谷折返", "direction": "bull", "message": msg})
+                        alert_count += 1
 
             # 主力大幅买入
             if inflow > 0 and inflow_pct >= buy_threshold:
@@ -829,15 +878,19 @@ def analyze(
             main_inflow = inflow > 0 and inflow_pct >= diverge_threshold  # 主力净流入占比达标
             if cp is not None and cp > diverge_price and main_outflow:
                 if ff and ff.super_large_net is not None and ff.super_large_net < 0:
-                    priority_items.append(f"⚠️ 拉升出货(涨{cp:+.1f}%但超大单净流出{abs(ff.super_large_net)/1e8:.2f}亿)")
+                    msg = f"⚠️ 拉升出货(涨{cp:+.1f}%但超大单净流出{abs(ff.super_large_net)/1e8:.2f}亿)"
                 else:
-                    priority_items.append(f"⚠️ 拉升出货(涨{cp:+.1f}%但主力净流出{inflow/1e8:.2f}亿,占{abs(inflow_pct):.0f}%)")
+                    msg = f"⚠️ 拉升出货(涨{cp:+.1f}%但主力净流出{inflow/1e8:.2f}亿,占{abs(inflow_pct):.0f}%)"
+                priority_items.append(msg)
+                journal_events.append({"category": "量价背离", "direction": "bear", "message": msg})
                 alert_count += 1
             elif cp is not None and cp < -diverge_price and main_inflow:
                 if ff and ff.is_institution_driven:
-                    priority_items.append(f"💎 打压吸筹(跌{cp:+.1f}%但超大单流入+{ff.super_large_net/1e8:.2f}亿)")
+                    msg = f"💎 打压吸筹(跌{cp:+.1f}%但超大单流入+{ff.super_large_net/1e8:.2f}亿)"
                 else:
-                    priority_items.append(f"💎 打压吸筹(跌{cp:+.1f}%但主力净流入{inflow/1e8:.2f}亿,占{inflow_pct:.0f}%)")
+                    msg = f"💎 打压吸筹(跌{cp:+.1f}%但主力净流入{inflow/1e8:.2f}亿,占{inflow_pct:.0f}%)"
+                priority_items.append(msg)
+                journal_events.append({"category": "量价背离", "direction": "bull", "message": msg})
                 alert_count += 1
 
             # 纵向异动：今日主力净流入强度是否异于自身近N日常态（方案B，z-score）
@@ -1056,6 +1109,8 @@ def analyze(
                 code=q.code, name=q.name,
                 messages=priority_items + items,
                 priority=bool(priority_items),
+                reversal_dir=reversal_dir,
+                journal_events=journal_events,
             ))
 
     # 高优先级资金流提醒（转向/背离）排在最前

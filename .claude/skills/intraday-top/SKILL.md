@@ -1,6 +1,6 @@
 ---
 name: intraday-top
-description: 日内顶部/底部雷达。用 5 分钟 K 线识别「冲高后衰竭」的日内相对高点（L1 预警/L2 确认/L3 加速）与镜像的「探底回升」底部（B1 预警/B2 确认/B3 启动），底部额外给出向上空间、止损空间与盈亏比，判断「拉升初期空间是否够大」；支持指数、持仓/自选高β标的、指定代码，以及近 N 日阈值回测。当用户问「今天的冲高下跌能不能提前发现」「日内高点能不能监测」「现在是不是日内顶部」「日内底/探底回升能不能确认」「拉升初期向上空间大不大」「日内顶部/底部信号准不准」时使用。
+description: 日内顶底雷达（顶部+底部合并）。用 5 分钟 K 线识别「冲高后衰竭」的日内相对高点（L1 预警/L2 确认/L3 加速）与镜像的「探底回升」底部（B1 预警/B2 确认/B3 启动），底部额外给出向上空间、止损空间与盈亏比；默认一次输出顶部+底部合并主表与「低点→B1→B2→B3→高点→L1」综合时间线，--top/--bottom 单看一侧。支持指数、持仓/自选高β标的、指定代码，以及近 N 日阈值回测。当用户问「今天的冲高下跌能不能提前发现」「日内高点能不能监测」「现在是不是日内顶部」「日内底/探底回升能不能确认」「拉升初期向上空间大不大」「日内顶部/底部信号准不准」时使用。
 ---
 
 # 日内顶部/底部雷达（intraday-top）
@@ -50,8 +50,12 @@ L2 确认后仍能躲掉当天跌幅的约 80%~87%（创业板/中证1000），L
 ## 用法
 
 ```bash
-# 默认：4 个基准指数 + 持仓/自选里的高β标的
+# 默认：顶部 + 底部 + 合并时间线，一屏出全（4 个基准指数 + 持仓/自选里的高β标的）
 py .claude/skills/intraday-top/scan_intraday_top.py
+
+# 只看一侧
+py .claude/skills/intraday-top/scan_intraday_top.py --top
+py .claude/skills/intraday-top/scan_intraday_top.py --bottom
 
 # 只看指数 / 只看持仓
 py .claude/skills/intraday-top/scan_intraday_top.py 指数
@@ -60,8 +64,8 @@ py .claude/skills/intraday-top/scan_intraday_top.py 持仓
 # 指定代码（逗号分隔）
 py .claude/skills/intraday-top/scan_intraday_top.py 399006,000852,512480
 
-# 镜像：日内底部（B1/B2/B3 + 向上空间/盈亏比）
-py .claude/skills/intraday-top/scan_intraday_top.py 底部
+# 只看底部（B1/B2/B3 + 向上空间/盈亏比）
+py .claude/skills/intraday-top/scan_intraday_top.py 底部              # 「底部」= --bottom 别名
 py .claude/skills/intraday-top/scan_intraday_top.py 持仓 --bottom
 py .claude/skills/intraday-top/scan_intraday_top.py 399006,512480 --bottom
 
@@ -70,7 +74,13 @@ py .claude/skills/intraday-top/scan_intraday_top.py --backtest 20
 py .claude/skills/intraday-top/scan_intraday_top.py --backtest 20 --bottom
 ```
 
-脚本输出：每标的层级、现价、日内高点（5min bar 结束时间）、距高回撤、L1/L2/L3 触发链路与价格；末尾附「权重 vs 小票」环境判断（上证50 距高 vs 创业板/中证1000 距高，判断是权重护盘还是同步走弱）。
+**默认（不加 `--top/--bottom`）输出三段**：
+
+1. **合并主表**：`阶段` 列把顶/底命中按时间串起来（如 `B1→B2→B3→L1` 表示早盘探底回升后冲高受阻），同一行给出 现价 / 日内低→高 / 反弹/距高 / 向上空间/盈亏比 / 较昨收。非高β（上证50 等）阶段前加 `*`，只作参照。
+2. **🔀 综合时间线**：每个标的按时间展开 `低 09:40@5943 → B1 09:45@5993 → … → 高 10:15@6094 → L1 10:20@6072`，一眼看出今天走的是「底部启动→冲高回落」还是单纯一边倒。
+3. **顶部 / 底部触发详情** + 「权重 vs 小票」环境判断（上证50 距高 vs 创业板/中证1000 距高）。
+
+一次扫描只拉一次 5min K，顶部与底部共用，不会重复请求。
 
 ## 盯盘线程集成（自动推送）
 

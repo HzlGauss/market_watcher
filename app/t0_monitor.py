@@ -1776,6 +1776,13 @@ class T0MonitorThread(threading.Thread):
         if not new_signals:
             return
 
+        # 加减仓信号落本地日志，避免只在控制台/推送里一闪而过
+        try:
+            from app.alert_journal import record_position_signals
+            record_position_signals(new_signals, dedup_sec=1800)
+        except Exception as e:
+            log.debug(f"写加减仓信号日志失败: {e}")
+
         self._print_position_signals(new_signals)
         if self._position_push:
             self._push_position_signals(new_signals)

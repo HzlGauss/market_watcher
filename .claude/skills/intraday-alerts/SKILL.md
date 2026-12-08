@@ -1,0 +1,52 @@
+---
+name: intraday-alerts
+description: 查询盘中高优先级信号日志（state/intraday_alerts.jsonl）。读取盯盘/T0监控/加减仓扫描落库的「资金流转向、峰谷折返、量价背离（拉升出货/打压吸筹）、加减仓」提醒，支持按标的、类别、日期、最近 N 天查询，解决滚动刷屏后提醒被冲掉、事后找不到的问题。当用户问「今天有哪些资金流转向/加减仓信号」「XX 今天出现过什么盘中提醒」「刚才那个转向提醒是什么」「把今天盘中的加减仓信号列出来」「复盘今天的资金流异动」时使用。
+---
+
+# 盘中信号日志查询（intraday-alerts）
+
+盯盘的控制台每轮都在滚动，资金流转向、峰谷折返、加减仓这类提醒一闪就没了。本 skill 把这些信号**同时落到本地日志**，随时按标的/类别/日期回查，不必翻终端历史。
+
+## 用法
+
+```bash
+# 今天全部盘中信号（默认时间倒序，最新在上）
+py .claude/skills/intraday-alerts/query_intraday_alerts.py
+
+# 某只标的今天的所有信号（代码或名称模糊匹配）
+py .claude/skills/intraday-alerts/query_intraday_alerts.py 600519
+py .claude/skills/intraday-alerts/query_intraday_alerts.py 茅台
+
+# 按类别过滤
+py .claude/skills/intraday-alerts/query_intraday_alerts.py --type 转向
+py .claude/skills/intraday-alerts/query_intraday_alerts.py --type 加减仓
+py .claude/skills/intraday-alerts/query_intraday_alerts.py --type 峰谷
+py .claude/skills/intraday-alerts/query_intraday_alerts.py --type 背离
+
+# 指定日期 / 最近 N 天 / 只看每个标的最新一条 / 时间正序
+py .claude/skills/intraday-alerts/query_intraday_alerts.py --date 2026-12-08 --asc
+py .claude/skills/intraday-alerts/query_intraday_alerts.py --days 5 --latest
+```
+
+## 记录哪些信号
+
+| 类别 | 来源 | 说明 |
+|---|---|---|
+| 资金流转向 | 盯盘 `analyzer.analyze` | 主力净流入符号翻转（由流出转流入 / 由流入转流出），需占成交额 ≥ `资金流转向最小占比` |
+| 峰谷折返 | 盯盘 `analyzer.analyze` | 累计仍为正/负，但自日内高点回落 / 低点回流达标（早于符号翻转的转向预警） |
+| 量价背离 | 盯盘 `analyzer.analyze` | 拉升出货（价升主力流出）/ 打压吸筹（价跌主力流入） |
+| 加减仓 | `T0MonitorThread` 持仓扫描、`scan_position.py` | 日K周期阶段的加仓/减仓信号 + 挂单区间 + 置信度 |
+
+## 数据来源与时效
+
+- 日志文件：`state/intraday_alerts.jsonl`，**append-only 按天累积**，每行一个事件。
+- 写入模块：`app/alert_journal.py`；盯盘主循环、T0 监控线程、scan_position 批量扫描共用。
+- **同类节流**：同一 `(代码, 类别, 方向)` 在 300 秒内（加减仓 1800 秒）只记一次，避免同一信号每轮扫描刷屏；因此日志是「信号首次出现」的时间线，不是逐轮快照。
+- 字段：`event_ts` / `date` / `time` / `code` / `name` / `category` / `direction`（bull/bear）/ `message` / `price` / `change_pct` / `main_net` / `main_pct` / `amount` / `extra`（加减仓含阶段、置信度、挂单区间、regime）。
+
+## 注意事项
+
+- **纯读本地 JSONL，零网络零 key**，不依赖 `MX_APIKEY` / `HITHINK_FINANCE_API_KEY`。
+- 日志从**本次改动启用后**开始积累；此前只打印在控制台的提醒不会自动补录。
+- 盯盘需处于运行状态才会产生资金流类记录；加减仓记录也可能来自手动跑 `scan_position.py`。
+- 要做因子回测/长期统计，直接读 JSONL；T0 信号已有自己的 `state/t0_signal_events.jsonl` 与 `t0-query` skill，本日志不重复记录。
