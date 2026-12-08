@@ -679,6 +679,9 @@ def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage
         else:
             sub_txt = "  --"
         print(f"  资金: 主力 {_fmt_amt(today_main)}{src_txt} | 净申赎 {sub_txt}")
+        pers_txt = _fmt_flow_persistence(flow.get("persistence"))
+        if pers_txt:
+            print(f"  资金持续性: {pers_txt}")
         print(f"  机构方向:{intent}")
     else:
         parts = [f"今日主力 {_fmt_amt(today_main)}{src_txt}"]
@@ -694,6 +697,9 @@ def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage
             elif today_main < 0 and chg > 0:
                 line += " ⚠️价涨主力出货"
         print(line)
+        pers_txt = _fmt_flow_persistence(flow.get("persistence"))
+        if pers_txt:
+            print(f"  资金持续性: {pers_txt}")
         print(f"  方向:{intent}")
     # 分时量价（5 分钟 K 线）：放量滞涨 / 放量止跌 / 量价配合，判当日派发与承接
     if vol_info and vol_info.get("ok"):
@@ -802,6 +808,9 @@ def main():
                     "main_src": main_src, "main_ts": main_ts}
             main_inflow_1d = today_main / 1e8 if today_main is not None else None
             main_inflow_5d = cum5 / 1e8 if cum5 else None
+
+        # 资金持续性 + 日内转向（本地逐日/逐笔序列，个股与 ETF 通用）
+        flow["persistence"] = _flow_persistence(_local_flow_daily(code))
 
         # 阶段定位（含资金轴）
         if klines and ts:
