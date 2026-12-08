@@ -110,8 +110,8 @@ py tools/sync_etf_kline.py daily    # 收盘后增量（近 250 交易日 upsert
 py tools/sync_etf_kline.py status   # 落盘状态
 
 # Sync ETF share (official 盘后申赎口径份额) to local DuckDB (etf_share.duckdb)
-py tools/sync_etf_share.py full [--days 250]     # 全历史回填最近 N 交易日（上交所逐日，免费无 key）
-py tools/sync_etf_share.py daily [--days 5]      # 收盘后增量（上交所自愈最近 N 日 + 深交所快照 T+1）
+py tools/sync_etf_share.py full [--days 250]     # 全历史回填最近 N 交易日（两市逐日，免费无 key）
+py tools/sync_etf_share.py daily [--days 5]      # 收盘后增量（沪市逐日 + 深市日频，两市自愈最近 N 日）
 py tools/sync_etf_share.py status [代码...]       # 落盘状态 + 最新净申赎
 py tools/sync_etf_share.py net <代码> [--days N]  # 单只 ETF 近 N 日净申购/净赎回序列
 

@@ -1,11 +1,11 @@
-"""本地 DuckDB 沪市 ETF 份额缓存 —— 官方盘后申赎口径的唯一权威源。
+"""本地 DuckDB ETF 份额缓存 —— 官方盘后申赎口径的唯一权威源。
 
 深交所 2026-11-30 起停止实时申赎指标、盘后数据改 T+1 披露，上交所口径一致。
 「申赎」的权威数字 = 交易所逐日公布的基金份额（TOT_VOL）。本模块把上交所
-（51/52/53/55/56/58 号段）ETF 的逐日份额落进 data/etf_share.duckdb，由
-tools/sync_etf_share.py 落盘；读时按「今日份额 - 昨日份额」算净申购/净赎回
-（份额变化），这是东财/妙想「净申购额估算值」背后的原始数字，且支持任意历史
-日期回填，不依赖 MX_APIKEY。
+（51/52/53/55/56/58 号段）逐日份额 + 深交所（15/16/18 号段）官方日频份额落进
+data/etf_share.duckdb，由 tools/sync_etf_share.py 落盘；读时按「今日份额 - 昨日
+份额」算净申购/净赎回（份额变化），这是东财/妙想「净申购额估算值」背后的原始
+数字，且支持任意历史日期回填，不依赖 MX_APIKEY。
 
 duckdb 为可选重依赖，此处惰性 import；库不存在 / 读取失败时静默降级返回 None，
 由调用方走远端（妙想）兜底，绝不因此报错或卡住。
@@ -159,7 +159,7 @@ def latest_date(code: str) -> Optional[str]:
 
 
 def latest_shares(code: str) -> Optional[tuple[str, float]]:
-    """最新一条 (stat_date, shares)，无数据返回 None（供 SZSE 快照 dedup：值未变则跳过）。"""
+    """最新一条 (stat_date, shares)，无数据返回 None。"""
     db = db_path()
     if not db.exists():
         return None

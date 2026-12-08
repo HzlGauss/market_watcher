@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ETF 份额落库 —— 官方盘后申赎口径的权威源（上交所逐日 + 深交所快照 diff）。
+"""ETF 份额落库 —— 官方盘后申赎口径的权威源（上交所逐日 + 深交所日频）。
 
 深交所 2026-11-30 起停止实时申赎指标、盘后数据改 T+1 披露（上交所口径一致），
 「申赎」的权威数字 = 交易所逐日公布的基金份额。本脚本落两份数据到
@@ -7,16 +7,17 @@ data/etf_share.duckdb，供 etf_share_local 按「今日 - 昨日份额」算净
 
 - 上交所（51/52/53/55/56/58）：akshare 直连 query.sse.com.cn 产品规模接口，
   逐日份额（TOT_VOL），**支持按日期回填历史**。
-- 深交所（15/16/18）：fund.szse.cn「当前规模(份)」快照，**数据自身无日期**，
-  只能每天盘后快照存库、次日 diff；按 T+1 口径标注为「今天之前最近交易日」，
-  dedup（值未变则跳过）避免刷出伪日期。
+- 深交所（15/16/18）：akshare fund_scale_daily_szse（深交所「基金规模-日频」接口
+  scsj_fund_jjgm），**逐日、带真实日期**，与沪市口径一致，也支持按日期回填。
+  （旧实现用 fund.szse.cn「当前规模」快照 diff，快照不变就 diff 出 0、且日期靠
+  推断，会产生伪 0 与错记日期，已废弃。）
 
-关键原则：落库的 stat_date 一律取数据自身口径——上交所取「统计日期」列，深交所
-按 T+1 推断「今天之前最近交易日」，绝不把快照记成当日/系统时钟。
+关键原则：落库的 stat_date 一律取数据自身口径——沪市取「统计日期」列、深市取
+「日期」列，绝不使用系统时钟或推断日期。
 
 子命令:
-    full [--days 250]   全历史回填最近 N 个交易日（默认 250 ≈ 1 年，仅上交所）
-    daily [--days 5]    收盘后增量（上交所自愈最近 N 日 + 深交所快照 diff）
+    full [--days 250]   全历史回填最近 N 个交易日（默认 250 ≈ 1 年）
+    daily [--days 5]    收盘后增量（两市自愈最近 N 日）
     status [代码...]     落盘状态（各 ETF bar 数 + 最新日期 + 最新净申赎）
     net <代码> [--days N] 单只 ETF 近 N 日净申购/净赎回序列
     confirm [--days 3] [--push]  盘后对账：国家队分时异动 × 份额净申赎
@@ -28,10 +29,10 @@ data/etf_share.duckdb，供 etf_share_local 按「今日 - 昨日份额」算净
     py tools/sync_etf_share.py net 510300 --days 20
     py tools/sync_etf_share.py confirm --push
 
-数据源: akshare fund_etf_scale_sse（上交所）+ fund.szse.cn（深交所快照），免费无需 key。
-库文件默认 data/etf_share.duckdb（环境变量 ETF_SHARE_DB_PATH 可覆盖）。
+数据源: akshare fund_etf_scale_sse（上交所）+ fund_scale_daily_szse（深交所日频），
+免费无需 key。库文件默认 data/etf_share.duckdb（环境变量 ETF_SHARE_DB_PATH 可覆盖）。
 
-时间提示: 上交所当日份额约 17:30 后陆续发布、22:00 稳妥；深交所 T+1 早上更新。
+时间提示: 沪市当日份额约 17:30 后陆续发布、22:00 稳妥；深市日频份额 T+1 发布。
 收盘后跑 daily 拿「最新已公布」交易日，无需盯点。
 """
 from __future__ import annotations
@@ -112,6 +113,7 @@ def _fmt_date(v) -> str:
     except Exception:
         pass
     try:
+        import pandas as pd
         return pd.Timestamp(v).strftime("%Y%m%d")
     except Exception:
         return ""
@@ -155,75 +157,73 @@ def _fetch_date(date_yyyymmdd: str) -> list[tuple[str, str, float]]:
     return rows
 
 
-def _fetch_szse_snapshot() -> list[tuple[str, float]]:
-    """拉深交所 ETF「当前规模(份)」快照，返回 [(code, shares)]。
+def _fetch_szse_range(start_yyyymmdd: str, end_yyyymmdd: str) -> list[tuple[str, str, float]]:
+    """拉深交所 ETF 官方日频份额（带真实日期），返回 [(code, stat_date, shares)]。
 
-    深交所 fund.szse.cn 只提供「当前规模」快照，**数据自身无日期**，须由调用方按
-    T+1 口径推断交易日；此处只取 code + 份额，绝不臆造日期。
+    数据源 ak.fund_scale_daily_szse（深交所「基金规模-日频」接口 scsj_fund_jjgm），
+    逐日给出每只 ETF 的基金份额，stat_date 严格取自「日期」列。接口单次最多 6 个月，
+    调用方负责切窗。
     """
-    import io
-
-    import requests
-
     try:
-        import pandas as pd
+        import akshare as ak
     except Exception:
         return []
 
-    url = "https://fund.szse.cn/api/report/ShowReport"
-    params = {"SHOWTYPE": "xlsx", "CATALOGID": "1000_lf", "TABKEY": "tab1",
-              "random": f"{time.time() % 1:.4f}"}
-    headers = {"Referer": "https://fund.szse.cn/marketdata/fundslist/index.html",
-               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     try:
-        r = requests.get(url, params=params, headers=headers, timeout=30)
-        df = pd.read_excel(io.BytesIO(r.content), engine="openpyxl")
+        df = ak.fund_scale_daily_szse(
+            start_date=start_yyyymmdd, end_date=end_yyyymmdd, symbol="ETF"
+        )
     except Exception as e:
-        print(f"  ⚠️ 深交所快照拉取失败: {e}")
+        print(f"  ⚠️ 深交所日频份额拉取失败（{start_yyyymmdd}~{end_yyyymmdd}）: {e}")
         return []
     if df is None or getattr(df, "empty", True):
         return []
 
-    rows: list[tuple[str, float]] = []
-    for _, row in df.iterrows():
-        code = str(row.get("基金代码", "") or "").strip().zfill(6)
+    rows: list[tuple[str, str, float]] = []
+    for _, r in df.iterrows():
+        code = str(r.get("基金代码", "") or "").strip().zfill(6)
         if not (len(code) == 6 and code.isdigit()):
             continue
-        shares = _to_float(row.get("当前规模(份)"))
-        if shares is None:
+        stat_date = _fmt_date(r.get("日期"))
+        shares = _to_float(r.get("基金份额"))
+        if not stat_date or shares is None:
             continue
-        rows.append((code, shares))
+        rows.append((code, stat_date, shares))
     return rows
 
 
-def _latest_completed_td() -> str:
-    """深交所快照对应的交易日（T+1 口径）：今天之前最近一个交易日。
+def _sync_szse(days: int = 5) -> int:
+    """深交所 ETF 官方日频份额落盘（逐日、带真实日期）。
 
-    深市份额 T+1 早上发布，任何时刻取到的「当前规模」都是今天之前的最近交易日，
-    故用「严格小于今天的最近交易日」标注，绝不用今天（避免把快照记成当日）。
-    """
-    today = date.today().strftime("%Y%m%d")
-    days = [d for d in _trading_days() if d < today]
-    return days[-1] if days else today
-
-
-def _sync_szse() -> int:
-    """深交所 ETF 份额快照落盘。
-
-    深交所「当前规模(份)」无日期、且随盘中申赎有微小 tick（如 280 份级，对数百亿份
-    可忽略），故不做精确 dedup——每次直接把最新快照写入「今天之前最近交易日」日期，
-    靠唯一索引 (code, stat_date) 同日内覆盖、跨日自然新增。返回落盘 ETF 数。
+    拉最近 days 个交易日区间（接口单次上限 6 个月，超长自动切窗），逐日写入
+    (code, stat_date, shares)。返回落盘行数。
     """
     from app import etf_share_local
 
-    rows = _fetch_szse_snapshot()
-    if not rows:
+    targets = _recent_days(max(days, 2))
+    if not targets:
         return 0
-    td = _latest_completed_td()
-    to_write: list[tuple[str, str, float]] = [(code, td, shares) for code, shares in rows]
-    etf_share_local.write_batch(to_write)
-    print(f"  ✓ 深交所快照({td}): {len(to_write)} 只落盘（快照口径·T+1 推断日期）")
-    return len(to_write)
+    start, end = targets[0], targets[-1]
+    # 接口单次最多 6 个月：按 ~150 自然日切窗
+    windows: list[tuple[str, str]] = []
+    cur_start = datetime.strptime(start, "%Y%m%d").date()
+    end_d = datetime.strptime(end, "%Y%m%d").date()
+    while cur_start <= end_d:
+        cur_end = min(cur_start + timedelta(days=150), end_d)
+        windows.append((cur_start.strftime("%Y%m%d"), cur_end.strftime("%Y%m%d")))
+        cur_start = cur_end + timedelta(days=1)
+
+    total = 0
+    for ws, we in windows:
+        rows = _fetch_szse_range(ws, we)
+        if not rows:
+            continue
+        etf_share_local.write_batch(rows)
+        n_dates = len(set(d for _, d, _ in rows))
+        n_codes = len(set(c for c, _, _ in rows))
+        total += len(rows)
+        print(f"  ✓ 深交所日频({ws}~{we}): {n_codes} 只 × {n_dates} 日 落盘")
+    return total
 
 
 def _require_duckdb() -> bool:
@@ -369,11 +369,11 @@ def main() -> int:
     if args.cmd in (None, "full"):
         n = _sync(getattr(args, "days", 250))
         print(f"==> 完成：{n} 个上交所交易日落盘")
-        _sync_szse()
+        _sync_szse(getattr(args, "days", 250))
     elif args.cmd == "daily":
         n = _sync(args.days)
         print(f"==> 完成：{n} 个上交所交易日落盘")
-        _sync_szse()
+        _sync_szse(args.days)
     elif args.cmd == "status":
         _status(args.codes)
     elif args.cmd == "net":
