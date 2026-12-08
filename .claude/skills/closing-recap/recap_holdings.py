@@ -248,7 +248,11 @@ def _local_flow_last(code):
     """本地当日资金流最后一条快照：data/fund_flow_intraday.duckdb（东财源）。
     只取今天的记录（避免把上一交易日数据当今日）；返回 dict
     （main_net/…/price/change_pct/ts/source），未命中返回 None。
-    注意是盘中累计到某时刻（盯盘线程最后落库），非全天口径。"""
+    注意是盘中累计到某时刻（盯盘线程最后落库），非全天口径。
+
+    收盘后（16:1x）东财分钟接口会追加一条**残缺快照**（大单/中单/小单为 N/A，
+    且「主力」值与 15:0x 完整快照严重背离，偶见符号翻转），不可信，故优先取
+    五档完整的最后一条，仅在该日无完整快照时才回退到最后一条。"""
     try:
         import duckdb
         con = duckdb.connect(str(_ROOT / "data" / "fund_flow_intraday.duckdb"), read_only=True)
@@ -257,7 +261,8 @@ def _local_flow_last(code):
                 "SELECT main_net, super_large_net, large_net, medium_net, small_net, "
                 "price, change_pct, pre_close, ts, source "
                 "FROM fund_flow_intraday WHERE code = ? AND CAST(ts AS DATE) = ? "
-                "ORDER BY ts DESC LIMIT 1",
+                "ORDER BY (large_net IS NOT NULL AND medium_net IS NOT NULL "
+                "AND small_net IS NOT NULL) DESC, ts DESC LIMIT 1",
                 [code, date.today()],
             ).fetchone()
         finally:
@@ -278,14 +283,22 @@ def _local_flow_daily(code, days=6):
     {date, n, first_ts, last_ts, first_main, last_main, last_chg}。
     用于「资金持续性」（连流入/流出天数、近N日正日占比）与「日内转向」
     （当日首个快照 → 最新快照是否翻向、摆动幅度）。注意当日最后一笔是
-    盘中累计到该时刻，非全天口径。"""
+    盘中累计到该时刻，非全天口径。
+
+    末日快照优先取五档完整者：收盘后东财会追加残缺快照（大单/中单/小单 N/A，
+    主力值失真/偶翻符号），不能用它判断当日主力方向与连续性。"""
     try:
         import duckdb
         con = duckdb.connect(str(_ROOT / "data" / "fund_flow_intraday.duckdb"), read_only=True)
         try:
+            _complete = ("large_net IS NOT NULL AND medium_net IS NOT NULL "
+                         "AND small_net IS NOT NULL")
             rows = con.execute(
-                "SELECT CAST(ts AS DATE) AS d, COUNT(*) AS n, MIN(ts) AS t0, MAX(ts) AS t1, "
-                "arg_min(main_net, ts) AS f, arg_max(main_net, ts) AS l, "
+                "SELECT CAST(ts AS DATE) AS d, COUNT(*) AS n, MIN(ts) AS t0, "
+                f"COALESCE(MAX(ts) FILTER (WHERE {_complete}), MAX(ts)) AS t1, "
+                "arg_min(main_net, ts) AS f, "
+                f"COALESCE(arg_max(main_net, ts) FILTER (WHERE {_complete}), "
+                "arg_max(main_net, ts)) AS l, "
                 "arg_max(change_pct, ts) AS chg "
                 "FROM fund_flow_intraday "
                 "WHERE code = ? AND CAST(ts AS DATE) >= ? "

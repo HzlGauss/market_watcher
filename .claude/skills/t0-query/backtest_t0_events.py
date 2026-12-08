@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import math
 import statistics
 import sys
 from datetime import datetime, timedelta
@@ -59,6 +60,31 @@ _ALL_HORIZONS = (15, 30, 60)
 
 # 与 app/min5_local._RETENTION_DAYS 对齐：超过该天数的 5 分钟数据已被清理
 _RETENTION_DAYS = 15
+
+# 样本充分性门槛：低于这些值前不要据此调 t0_monitor 评分权重
+_MIN_TRADING_DAYS = 20   # 需跨 ≥2 种行情 regime，约一个自然月
+_MIN_EVENTS = 2000       # 原始事件数，把基准胜率压到 ±3-4pp
+_MIN_BUCKET_N = 150      # 关键子组样本数，才够 ±8pp
+_SMALL_N = 50            # 低于此值的桶视为小样本，结论不可靠
+
+
+# --------------------------------------------------------------- 统计工具
+
+def wilson_ci(wins: int, n: int, z: float = 1.96):
+    """二项胜率的 Wilson 95% 置信区间，返回 (低, 高)，单位 %。"""
+    if n <= 0:
+        return (0.0, 0.0)
+    p = wins / n
+    denom = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, (center - half) * 100), min(100.0, (center + half) * 100))
+
+
+def win_ci_half(wins: int, n: int) -> float:
+    """Wilson 95% 区间半宽（pp），用于表格展示。"""
+    lo, hi = wilson_ci(wins, n)
+    return (hi - lo) / 2
 
 
 # --------------------------------------------------------------- 键与装载
@@ -300,10 +326,13 @@ def bucket_stats(rows: List[dict], key_fn, order: List[str],
         if not items or len(items) < min_n:
             continue
         rets = [x["dir_ret"] for x in items]
+        wins = sum(1 for x in items if x["dir_ret"] >= cost)
         out.append({
             "bucket": key,
             "n": len(items),
-            "win_rate": round(sum(1 for x in items if x["dir_ret"] >= cost) / len(items) * 100, 1),
+            "win_rate": round(wins / len(items) * 100, 1),
+            "ci": round(win_ci_half(wins, len(items)), 1),
+            "small": len(items) < _SMALL_N,
             "avg_ret": round(statistics.mean(rets), 3),
             "med_ret": round(statistics.median(rets), 3),
             "avg_mfe": round(statistics.mean([x["mfe"] for x in items]), 3),
@@ -320,7 +349,9 @@ def print_baseline(rows: List[dict], horizon: int, cost: float) -> None:
         print("  暂无可用样本")
         return
     rets = [r["dir_ret"] for r in rows]
-    print(f"  胜率 {sum(1 for r in rows if r['dir_ret'] >= cost) / len(rows) * 100:.1f}%"
+    wins = sum(1 for r in rows if r["dir_ret"] >= cost)
+    lo, hi = wilson_ci(wins, len(rows))
+    print(f"  胜率 {wins / len(rows) * 100:.1f}%（95%CI {lo:.1f}~{hi:.1f}%）"
           f" | 平均方向收益 {statistics.mean(rets):+.3f}%"
           f" | 中位 {statistics.median(rets):+.3f}%"
           f" | 平均MFE {statistics.mean([r['mfe'] for r in rows]):+.3f}%"
@@ -328,24 +359,95 @@ def print_baseline(rows: List[dict], horizon: int, cost: float) -> None:
     for st, label in (("buy", "买入"), ("sell", "卖出")):
         sub = [r for r in rows if r["signal_type"] == st]
         if sub:
+            w = sum(1 for r in sub if r["dir_ret"] >= cost)
+            l, h = wilson_ci(w, len(sub))
             print(f"    {label}: n={len(sub)}"
-                  f" 胜率{sum(1 for r in sub if r['dir_ret'] >= cost) / len(sub) * 100:.1f}%"
+                  f" 胜率{w / len(sub) * 100:.1f}%（95%CI {l:.1f}~{h:.1f}%）"
                   f" 平均{statistics.mean([r['dir_ret'] for r in sub]):+.3f}%")
 
 
-def print_bucket_tables(rows: List[dict], min_n: int, cost: float) -> None:
-    print("\n[因子分组] 胜率 / 平均方向收益（按前向窗口）")
+def print_coverage(rows: List[dict], events: int, cost: float) -> tuple:
+    """按交易日拆分样本，暴露 regime 依赖；返回 (交易日数, 各日子样本)。"""
+    by_date: Dict[str, List[dict]] = {}
+    for r in rows:
+        by_date.setdefault(str(r.get("date") or "?"), []).append(r)
+    dates = sorted(by_date)
+    print(f"\n[样本覆盖] {len(dates)} 个交易日 / {len(rows)} 个可用样本 / 原始事件 {events} 条")
+    print(f"    {'日期':<12}{'n':>5}{'胜率%':>8}{'95%CI':>15}{'平均收益%':>11}")
+    for d in dates:
+        items = by_date[d]
+        w = sum(1 for x in items if x["dir_ret"] >= cost)
+        lo, hi = wilson_ci(w, len(items))
+        print(f"    {d:<12}{len(items):>5}{w / len(items) * 100:>8.1f}"
+              f"{lo:>7.1f}~{hi:<7.1f}"
+              f"{statistics.mean([x['dir_ret'] for x in items]):>11.3f}")
+    return len(dates), by_date
+
+
+def print_sufficiency(rows: List[dict], events: int, trading_days: int,
+                      bucket_tables: Dict[str, List[dict]]) -> dict:
+    """对照样本门槛给出「够不够调权重」的明确结论。"""
+    n = len(rows)
+    day_ok = trading_days >= _MIN_TRADING_DAYS
+    ev_ok = events >= _MIN_EVENTS
+    # 关键子组：真正要拿来下结论的高价值桶必须各自够量——
+    # 共振 4+（信号质量）与满足度 70+（概率门槛）。密集桶（3 / 50-69）够量无意义。
+    required = [("多重共振", "4+"), ("条件满足度", "70+")]
+    key_buckets, missing = [], []
+    for title, bucket in required:
+        match = next((b for b in bucket_tables.get(title, []) if b["bucket"] == bucket), None)
+        if match and match["n"] >= _MIN_BUCKET_N:
+            key_buckets.append(f"{title}·{bucket}(n={match['n']})")
+        else:
+            have = match["n"] if match else 0
+            missing.append(f"{title}·{bucket}(n={have})")
+    sub_ok = not missing
+    ok = day_ok and ev_ok and sub_ok
+
+    mark = lambda c: "✅" if c else "❌"  # noqa: E731
+    print("\n[样本充分性]")
+    print(f"    {mark(day_ok)} 交易日 {trading_days}/{_MIN_TRADING_DAYS}"
+          f"（需跨 ≥2 种行情 regime）")
+    print(f"    {mark(ev_ok)} 原始事件 {events}/{_MIN_EVENTS}")
+    if sub_ok:
+        print(f"    ✅ 关键子组够量: {', '.join(key_buckets)}")
+    else:
+        print(f"    ❌ 关键子组未达 n≥{_MIN_BUCKET_N}: {', '.join(missing)}")
+    if ok:
+        print("    结论: 样本基本够，可开始评估因子权重调整")
+    else:
+        print("    结论: 样本不足，勿据此调 t0_monitor 评分权重（继续每日收盘后跑）")
+    return {
+        "sufficient": ok,
+        "trading_days": trading_days,
+        "trading_days_ok": day_ok,
+        "events": events,
+        "events_ok": ev_ok,
+        "key_bucket_ok": sub_ok,
+        "key_buckets": key_buckets,
+        "key_buckets_missing": missing,
+    }
+
+
+def print_bucket_tables(rows: List[dict], min_n: int, cost: float) -> Dict[str, List[dict]]:
+    print("\n[因子分组] 胜率 ±95%CI / 平均方向收益（⚠ = n<50 小样本，结论不可靠）")
+    tables: Dict[str, List[dict]] = {}
     for title, key_fn, order in GROUPS:
         print(f"\n  {title}")
-        print(f"    {'分组':<10}{'n':>5}{'胜率%':>8}{'平均收益%':>10}{'中位%':>9}{'MFE%':>8}{'MAE%':>8}")
+        print(f"    {'分组':<10}{'n':>5}{'胜率%':>8}{'±pp':>6}{'平均收益%':>10}"
+              f"{'中位%':>9}{'MFE%':>8}{'MAE%':>8}")
         any_row = False
-        for b in bucket_stats(rows, key_fn, order, min_n, cost):
+        stats = bucket_stats(rows, key_fn, order, min_n, cost)
+        tables[title] = stats
+        for b in stats:
             any_row = True
-            print(f"    {b['bucket']:<10}{b['n']:>5}{b['win_rate']:>8.1f}"
-                  f"{b['avg_ret']:>10.3f}{b['med_ret']:>9.3f}"
+            flag = "⚠" if b["small"] else " "
+            print(f"    {b['bucket']:<10}{b['n']:>5}{flag}{b['win_rate']:>7.1f}"
+                  f"{b['ci']:>6.1f}{b['avg_ret']:>10.3f}{b['med_ret']:>9.3f}"
                   f"{b['avg_mfe']:>8.3f}{b['avg_mae']:>8.3f}")
         if not any_row:
             print("    （样本不足，跳过）")
+    return tables
 
 
 def main() -> None:
@@ -442,25 +544,29 @@ def main() -> None:
         return
 
     print_baseline(rows, horizon, args.cost)
-    print_bucket_tables(rows, args.min_n, args.cost)
+    trading_days, _by_date = print_coverage(rows, len(events), args.cost)
+    bucket_tables = print_bucket_tables(rows, args.min_n, args.cost)
+    sufficiency = print_sufficiency(rows, len(events), trading_days, bucket_tables)
 
+    base_wins = sum(1 for r in rows if r["dir_ret"] >= args.cost)
+    base_lo, base_hi = wilson_ci(base_wins, len(rows))
     result = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "horizon_min": horizon,
         "cost_pct": args.cost,
         "events": len(events),
         "samples": len(rows),
+        "trading_days": trading_days,
+        "sufficiency": sufficiency,
         "label_stats": stats,
         "baseline": {
             "n": len(rows),
-            "win_rate": round(sum(1 for r in rows if r["dir_ret"] >= args.cost) / len(rows) * 100, 1),
+            "win_rate": round(base_wins / len(rows) * 100, 1),
+            "win_ci95": [round(base_lo, 1), round(base_hi, 1)],
             "avg_ret": round(statistics.mean([r["dir_ret"] for r in rows]), 3),
             "med_ret": round(statistics.median([r["dir_ret"] for r in rows]), 3),
         },
-        "buckets": {
-            title: bucket_stats(rows, key_fn, order, args.min_n, args.cost)
-            for title, key_fn, order in GROUPS
-        },
+        "buckets": bucket_tables,
     }
     try:
         with open(OUT_PATH, "w", encoding="utf-8") as f:
