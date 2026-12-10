@@ -49,4 +49,4 @@ py .claude/skills/intraday-alerts/query_intraday_alerts.py --days 5 --latest
 - **纯读本地 JSONL，零网络零 key**，不依赖 `MX_APIKEY` / `HITHINK_FINANCE_API_KEY`。
 - 日志从**本次改动启用后**开始积累；此前只打印在控制台的提醒不会自动补录。
 - 盯盘需处于运行状态才会产生资金流类记录；加减仓记录也可能来自手动跑 `scan_position.py`。
-- 要做因子回测/长期统计，直接读 JSONL；T0 信号已有自己的 `state/t0_signal_events.jsonl` 与 `t0-query` skill，本日志不重复记录。
+- 要做因子回测/长期统计，跑 `py .claude/skills/t0-query/backtest_t0_events.py --source alert`：本日志已纳入统一事件回测（bull→buy / bear→sell 方向性参考，按类别/方向/加减仓动作/阶段/置信度/regime/时段分桶统计前向 15/30/60 分钟胜率），收益标签持久化到 `state/t0_event_outcomes.jsonl`。

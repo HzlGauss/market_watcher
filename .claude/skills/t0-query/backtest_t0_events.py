@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""做T信号事件回测：验证「多重信号共振」等因子是否真的对应更高胜率。
+"""盘中信号统一回测（做T / 日内顶底 / 盘中提醒）。
 
 背景（为什么不直接给「确定性评分」）：
   - 做T依赖 5 分钟盘中数据，日K无法忠实回测；
   - 本地 min5.duckdb 只保留近 15 自然日，历史样本有限；
-  - 因此先由 T0MonitorThread 把每次触发落库到 state/t0_signal_events.jsonl，
+  - 因此先由监控线程把每次触发落库到 state/*.jsonl，
     积累样本后用本脚本按因子分组统计前向收益，验证哪些维度有效，再定权重。
+
+覆盖的四类事件（一次运行全部回测，分区出结论，不混算）：
+  ┌ t0      做T信号        state/t0_signal_events.jsonl      buy/sell 原样
+  ├ top     日内顶部       state/intraday_top_events.jsonl   L1/L2/L3 → sell
+  ├ bottom  日内底部       state/intraday_bottom_events.jsonl B1/B2/B3 → buy
+  └ alert   盘中提醒       state/intraday_alerts.jsonl       bull→buy / bear→sell
+每类事件的方向语义不同（做T是交易信号、顶底是时点信号、提醒是观察信号），
+因此基准/指标/样本门槛各自独立，只在最后给一张跨类汇总。
 
 样本持久化（重要）：
   min5.duckdb 15 天滚动清理，若只做即时汇总，超过 15 天的样本永久丢失。
@@ -21,9 +29,10 @@
   - 同时统计窗口内 MFE / MAE（最大有利/不利偏移）。
 
 用法:
-    py .claude/skills/t0-query/backtest_t0_events.py [--horizon 30] [--file PATH]
-                                                    [--min-n 3] [--cost 0.2]
-                                                    [--rebuild] [--no-persist]
+    py .claude/skills/t0-query/backtest_t0_events.py                 # 四类全跑
+    py .claude/skills/t0-query/backtest_t0_events.py --source top    # 只跑一类
+    py .claude/skills/t0-query/backtest_t0_events.py [--horizon 30] [--cost 0.2]
+                                                    [--min-n 3] [--rebuild] [--json]
 """
 from __future__ import annotations
 
@@ -35,7 +44,7 @@ import statistics
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 for _s in (sys.stdout, sys.stderr):
     if hasattr(_s, "reconfigure"):
@@ -51,8 +60,8 @@ from app import min5_local  # noqa: E402
 from app.helpers import _detect_market  # noqa: E402
 from app.t0_factors import AXIS_LABELS  # noqa: E402
 
-EVENTS_PATH = _ROOT / "state" / "t0_signal_events.jsonl"
-OUTCOMES_PATH = _ROOT / "state" / "t0_event_outcomes.jsonl"
+STATE_DIR = _ROOT / "state"
+OUTCOMES_PATH = STATE_DIR / "t0_event_outcomes.jsonl"
 OUT_PATH = Path(__file__).resolve().parent / "backtest_t0_result.json"
 
 _HORIZON_BARS = {15: 3, 30: 6, 60: 12}
@@ -61,11 +70,21 @@ _ALL_HORIZONS = (15, 30, 60)
 # 与 app/min5_local._RETENTION_DAYS 对齐：超过该天数的 5 分钟数据已被清理
 _RETENTION_DAYS = 15
 
-# 样本充分性门槛：低于这些值前不要据此调 t0_monitor 评分权重
+# 样本充分性门槛：低于这些值前不要据此调评分权重
 _MIN_TRADING_DAYS = 20   # 需跨 ≥2 种行情 regime，约一个自然月
-_MIN_EVENTS = 2000       # 原始事件数，把基准胜率压到 ±3-4pp
-_MIN_BUCKET_N = 150      # 关键子组样本数，才够 ±8pp
-_SMALL_N = 50            # 低于此值的桶视为小样本，结论不可靠
+
+# 事件日志里分组要用到的因子字段：一起写进收益标签缓存，
+# 将来事件日志被清理时回测仍可分组。
+FACTOR_FIELDS = (
+    # 做T
+    "resonance_count", "resonance_axes", "prob", "risk_reward",
+    "trend_direction", "conflict", "bb_signal",
+    # 日内顶底
+    "level", "applicable", "gap_pct", "retrace_pct", "vol_shrink",
+    "rebound_pct", "upside_pct", "downside_pct", "space_ok", "rr",
+    # 盘中提醒
+    "category", "direction", "main_pct", "change_pct", "extra",
+)
 
 
 # --------------------------------------------------------------- 统计工具
@@ -87,17 +106,304 @@ def win_ci_half(wins: int, n: int) -> float:
     return (hi - lo) / 2
 
 
+# --------------------------------------------------------------- 分桶函数
+
+def _res_bucket(v) -> str:
+    if v is None:
+        return "未知"
+    v = int(v)
+    if v <= 1:
+        return "0-1"
+    return {2: "2", 3: "3"}.get(v, "4+")
+
+
+def _prob_bucket(v) -> str:
+    if v is None:
+        return "未知"
+    v = int(v)
+    if v < 30:
+        return "<30"
+    if v < 50:
+        return "30-49"
+    if v < 70:
+        return "50-69"
+    return "70+"
+
+
+def _rr_bucket(v) -> str:
+    try:
+        v = float(v or 0)
+    except (TypeError, ValueError):
+        return "未知"
+    if v < 1:
+        return "<1"
+    if v < 2:
+        return "1-2"
+    if v < 4:
+        return "2-4"
+    return "4+"
+
+
+def _trend_bucket(r: dict) -> str:
+    td = r.get("trend_direction")
+    st = r.get("signal_type")
+    if td is None or st is None:
+        return "未知"
+    want = 1 if st == "buy" else -1
+    if td == want:
+        return "顺势"
+    if td == 0:
+        return "中性/不足"
+    return "逆势"
+
+
+def _time_bucket(r: dict) -> str:
+    """按触发时段分桶：早盘/盘中/午后/尾盘。"""
+    t = str(r.get("time") or "")
+    try:
+        hh, mm = int(t[:2]), int(t[3:5])
+    except (ValueError, IndexError):
+        return "未知"
+    hm = hh * 60 + mm
+    if hm < 10 * 60 + 30:
+        return "早盘"
+    if hm < 13 * 60 + 30:
+        return "盘中"
+    if hm < 14 * 60 + 30:
+        return "午后"
+    return "尾盘"
+
+
+def _gap_bucket(v) -> str:
+    if v is None:
+        return "未知"
+    v = float(v)
+    if v > 0.3:
+        return "高开"
+    if v < -0.3:
+        return "低开"
+    return "平开"
+
+
+def _retrace_bucket(v) -> str:
+    if v is None:
+        return "未知"
+    v = float(v)
+    if v <= -1.0:
+        return "≥1%回撤"
+    if v <= -0.5:
+        return "0.5-1%"
+    if v < 0:
+        return "<0.5%"
+    return "无回撤"
+
+
+def _rebound_bucket(v) -> str:
+    if v is None:
+        return "未知"
+    v = float(v)
+    if v >= 2:
+        return "≥2%"
+    if v >= 1:
+        return "1-2%"
+    if v > 0:
+        return "0-1%"
+    return "≤0"
+
+
+def _bool_bucket(v) -> str:
+    if v is None:
+        return "未知"
+    return "是" if v else "否"
+
+
+def _conf_bucket(v) -> str:
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return "未知"
+    if v < 40:
+        return "<40"
+    if v < 60:
+        return "40-59"
+    if v < 80:
+        return "60-79"
+    return "80+"
+
+
+_SIGNAL_DIR_GROUP = ("信号方向", lambda r: "买入" if r.get("signal_type") == "buy" else "卖出",
+                     ["买入", "卖出"])
+_TIME_GROUP = ("触发时段", _time_bucket, ["早盘", "盘中", "午后", "尾盘"])
+
+
+def _t0_groups():
+    return [
+        ("多重共振", lambda r: _res_bucket(r.get("resonance_count")),
+         ["0-1", "2", "3", "4+"]),
+        ("条件满足度", lambda r: _prob_bucket(r.get("prob")),
+         ["<30", "30-49", "50-69", "70+"]),
+        ("盈亏比 RR", lambda r: _rr_bucket(r.get("risk_reward")),
+         ["<1", "1-2", "2-4", "4+"]),
+        ("15min趋势", _trend_bucket, ["顺势", "中性/不足", "逆势"]),
+        ("多空分歧", lambda r: "是" if r.get("conflict") else "否", ["是", "否"]),
+        _SIGNAL_DIR_GROUP,
+        ("布林位置", lambda r: r.get("bb_signal") or "—",
+         ["触及上轨", "上轨", "偏强", "中性", "偏弱", "下轨", "触及下轨", "—"]),
+        _TIME_GROUP,
+    ] + [
+        (f"轴·{label}",
+         (lambda ax: (lambda r: "确认" if (r.get("resonance_axes") or {}).get(ax) else "未确认"))(ax),
+         ["确认", "未确认"])
+        for ax, label in AXIS_LABELS.items()
+    ]
+
+
+def _top_groups():
+    return [
+        ("等级", lambda r: r.get("level") or "—", ["L1", "L2", "L3"]),
+        ("适用性", lambda r: _bool_bucket(r.get("applicable")), ["是", "否"]),
+        ("开盘缺口", lambda r: _gap_bucket(r.get("gap_pct")), ["高开", "平开", "低开"]),
+        ("高点回撤", lambda r: _retrace_bucket(r.get("retrace_pct")),
+         ["≥1%回撤", "0.5-1%", "<0.5%", "无回撤"]),
+        ("缩量", lambda r: _bool_bucket(r.get("vol_shrink")), ["是", "否"]),
+        _TIME_GROUP,
+    ]
+
+
+def _bottom_groups():
+    return [
+        ("等级", lambda r: r.get("level") or "—", ["B1", "B2", "B3"]),
+        ("适用性", lambda r: _bool_bucket(r.get("applicable")), ["是", "否"]),
+        ("开盘缺口", lambda r: _gap_bucket(r.get("gap_pct")), ["高开", "平开", "低开"]),
+        ("低点反弹", lambda r: _rebound_bucket(r.get("rebound_pct")),
+         ["≥2%", "1-2%", "0-1%", "≤0"]),
+        ("空间充足", lambda r: _bool_bucket(r.get("space_ok")), ["是", "否"]),
+        ("盈亏比 RR", lambda r: _rr_bucket(r.get("rr")), ["<1", "1-2", "2-4", "4+"]),
+        ("缩量", lambda r: _bool_bucket(r.get("vol_shrink")), ["是", "否"]),
+        _TIME_GROUP,
+    ]
+
+
+def _alert_groups():
+    return [
+        ("提醒类别", lambda r: r.get("category") or "—",
+         ["资金流转向", "峰谷折返", "量价背离", "加减仓"]),
+        ("方向", lambda r: {"bull": "看多", "bear": "看空"}.get(r.get("direction") or "", "—"),
+         ["看多", "看空"]),
+        ("加减仓动作", lambda r: (r.get("extra") or {}).get("action") or "—",
+         ["add", "reduce", "—"]),
+        ("技术阶段", lambda r: (r.get("extra") or {}).get("stage") or "—",
+         ["下跌期", "磨底期", "上涨期", "—"]),
+        ("置信度", lambda r: _conf_bucket((r.get("extra") or {}).get("confidence")),
+         ["<40", "40-59", "60-79", "80+"]),
+        ("行情环境", lambda r: (r.get("extra") or {}).get("regime") or "—",
+         ["熊市", "震荡", "牛市", "—"]),
+        _TIME_GROUP,
+    ]
+
+
+# --------------------------------------------------------------- 事件源注册
+
+def _t0_signal_type(ev: dict) -> Optional[str]:
+    return ev.get("signal_type")
+
+
+def _always(direction: str) -> Callable[[dict], str]:
+    return lambda _ev: direction
+
+
+def _alert_signal_type(ev: dict) -> Optional[str]:
+    return {"bull": "buy", "bear": "sell"}.get((ev.get("direction") or "").lower())
+
+
+def _t0_tag(_ev: dict) -> str:
+    return ""
+
+
+def _level_tag(ev: dict) -> str:
+    return str(ev.get("level") or "")
+
+
+def _category_tag(ev: dict) -> str:
+    return str(ev.get("category") or "")
+
+
+class Source:
+    """一类事件的回测配置。"""
+
+    def __init__(self, key: str, label: str, path: Path,
+                 signal_type: Callable[[dict], Optional[str]],
+                 tag: Callable[[dict], str],
+                 groups: Callable[[], list],
+                 key_buckets: List[tuple],
+                 min_events: int,
+                 min_bucket_n: int = 150,
+                 note: str = ""):
+        self.key = key
+        self.label = label
+        self.path = path
+        self.signal_type = signal_type
+        self.tag = tag
+        self.groups = groups
+        self.key_buckets = key_buckets
+        self.min_events = min_events
+        self.min_bucket_n = min_bucket_n
+        self.note = note
+
+
+SOURCES: Dict[str, Source] = {s.key: s for s in [
+    Source("t0", "做T信号", STATE_DIR / "t0_signal_events.jsonl",
+           _t0_signal_type, _t0_tag, _t0_groups,
+           [("多重共振", "4+"), ("条件满足度", "70+")],
+           min_events=2000, min_bucket_n=150,
+           note="buy/sell 交易信号，15/30/60 分钟方向收益"),
+    Source("top", "日内顶部", STATE_DIR / "intraday_top_events.jsonl",
+           _always("sell"), _level_tag, _top_groups,
+           [("等级", "L2"), ("等级", "L3")],
+           min_events=300, min_bucket_n=100,
+           note="L1/L2/L3 一律按 sell 计（看跌为胜），不是交易指令"),
+    Source("bottom", "日内底部", STATE_DIR / "intraday_bottom_events.jsonl",
+           _always("buy"), _level_tag, _bottom_groups,
+           [("等级", "B2"), ("等级", "B3")],
+           min_events=300, min_bucket_n=100,
+           note="B1/B2/B3 一律按 buy 计（看涨为胜），底部反弹时点信号"),
+    Source("alert", "盘中提醒", STATE_DIR / "intraday_alerts.jsonl",
+           _alert_signal_type, _category_tag, _alert_groups,
+           [("提醒类别", "加减仓"), ("提醒类别", "资金流转向")],
+           min_events=200, min_bucket_n=100,
+           note="bull→buy / bear→sell 的方向性参考，提醒本身不是交易信号"),
+]}
+
+
+def normalize_event(ev: dict, src: Source) -> Optional[dict]:
+    """补齐 signal_type / _tag / _source，方向识别失败返回 None。"""
+    st = src.signal_type(ev)
+    if st not in ("buy", "sell"):
+        return None
+    out = dict(ev)
+    out["signal_type"] = st
+    out["_tag"] = src.tag(ev)
+    out["_source"] = src.key
+    return out
+
+
 # --------------------------------------------------------------- 键与装载
 
-def event_key(ev: dict) -> str:
-    return f"{ev.get('code')}|{ev.get('signal_type')}|{float(ev.get('event_ts', 0)):.3f}"
+def event_key(ev: dict, source: str = "t0") -> str:
+    # t0 沿用老格式（兼容已积累的收益标签缓存）；其他来源加前缀与 tag 防撞键
+    base = (f"{ev.get('code')}|{ev.get('signal_type')}|"
+            f"{float(ev.get('event_ts', 0)):.3f}")
+    if source == "t0":
+        return base
+    return f"{source}|{base}|{ev.get('_tag') or ''}"
 
 
-def outcome_key(ev: dict, horizon: int) -> str:
-    return f"{event_key(ev)}|{horizon}"
+def outcome_key(ev: dict, horizon: int, source: str = "t0") -> str:
+    return f"{event_key(ev, source)}|{horizon}"
 
 
-def load_events(path: Path) -> List[dict]:
+def load_events(src: Source) -> List[dict]:
+    path = src.path
     if not path.exists():
         return []
     out, seen = [], set()
@@ -110,7 +416,10 @@ def load_events(path: Path) -> List[dict]:
                 ev = json.loads(line)
             except Exception:
                 continue
-            key = event_key(ev)
+            ev = normalize_event(ev, src)
+            if ev is None:
+                continue
+            key = event_key(ev, src.key)
             if key in seen:  # 同一事件重复落库时去重
                 continue
             seen.add(key)
@@ -118,8 +427,11 @@ def load_events(path: Path) -> List[dict]:
     return out
 
 
-def load_outcomes(path: Path) -> Dict[str, dict]:
-    """读已持久化的收益标签，按 outcome_key 去重（先写先赢，结果确定性）。"""
+def load_outcomes(path: Path, source: Optional[str] = None) -> Dict[str, dict]:
+    """读已持久化的收益标签，按 key 去重（先写先赢，结果确定性）。
+
+    历史记录没有 source 字段，一律视为 t0。
+    """
     if not path.exists():
         return {}
     out = {}
@@ -133,8 +445,11 @@ def load_outcomes(path: Path) -> Dict[str, dict]:
             except Exception:
                 continue
             key = rec.get("key")
-            if key and key not in out:
-                out[key] = rec
+            if not key or key in out:
+                continue
+            if source is not None and rec.get("source", "t0") != source:
+                continue
+            out[key] = rec
     return out
 
 
@@ -215,8 +530,10 @@ def _event_expired(ev: dict) -> bool:
 def _build_outcome(ev: dict, horizon: int, metrics: Optional[dict]) -> dict:
     """构造一行持久化记录：成功标签或过期标记。"""
     rec = {
-        "key": outcome_key(ev, horizon),
-        "event_key": event_key(ev),
+        "key": outcome_key(ev, horizon, ev.get("_source", "t0")),
+        "event_key": event_key(ev, ev.get("_source", "t0")),
+        "source": ev.get("_source", "t0"),
+        "tag": ev.get("_tag"),
         "code": ev.get("code"),
         "name": ev.get("name"),
         "signal_type": ev.get("signal_type"),
@@ -226,13 +543,7 @@ def _build_outcome(ev: dict, horizon: int, metrics: Optional[dict]) -> dict:
         "horizon_min": horizon,
         "price": ev.get("price"),
         # 因子字段一起持久化：事件日志将来若被清理，回测仍可分组
-        "resonance_count": ev.get("resonance_count"),
-        "resonance_axes": ev.get("resonance_axes"),
-        "prob": ev.get("prob"),
-        "risk_reward": ev.get("risk_reward"),
-        "trend_direction": ev.get("trend_direction"),
-        "conflict": ev.get("conflict"),
-        "bb_signal": ev.get("bb_signal"),
+        **{k: ev.get(k) for k in FACTOR_FIELDS if k in ev},
         "labeled_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     if metrics is None:
@@ -244,76 +555,6 @@ def _build_outcome(ev: dict, horizon: int, metrics: Optional[dict]) -> dict:
 
 
 # --------------------------------------------------------------- 分桶统计
-
-def _res_bucket(v) -> str:
-    if v is None:
-        return "未知"
-    v = int(v)
-    if v <= 1:
-        return "0-1"
-    return {2: "2", 3: "3"}.get(v, "4+")
-
-
-def _prob_bucket(v) -> str:
-    if v is None:
-        return "未知"
-    v = int(v)
-    if v < 30:
-        return "<30"
-    if v < 50:
-        return "30-49"
-    if v < 70:
-        return "50-69"
-    return "70+"
-
-
-def _rr_bucket(v) -> str:
-    try:
-        v = float(v or 0)
-    except (TypeError, ValueError):
-        return "未知"
-    if v < 1:
-        return "<1"
-    if v < 2:
-        return "1-2"
-    if v < 4:
-        return "2-4"
-    return "4+"
-
-
-def _trend_bucket(r: dict) -> str:
-    td = r.get("trend_direction")
-    st = r.get("signal_type")
-    if td is None or st is None:
-        return "未知"
-    want = 1 if st == "buy" else -1
-    if td == want:
-        return "顺势"
-    if td == 0:
-        return "中性/不足"
-    return "逆势"
-
-
-GROUPS = [
-    ("多重共振", lambda r: _res_bucket(r.get("resonance_count")),
-     ["0-1", "2", "3", "4+"]),
-    ("条件满足度", lambda r: _prob_bucket(r.get("prob")),
-     ["<30", "30-49", "50-69", "70+"]),
-    ("盈亏比 RR", lambda r: _rr_bucket(r.get("risk_reward")),
-     ["<1", "1-2", "2-4", "4+"]),
-    ("15min趋势", _trend_bucket, ["顺势", "中性/不足", "逆势"]),
-    ("多空分歧", lambda r: "是" if r.get("conflict") else "否", ["是", "否"]),
-    ("信号方向", lambda r: "买入" if r.get("signal_type") == "buy" else "卖出",
-     ["买入", "卖出"]),
-    ("布林位置", lambda r: r.get("bb_signal") or "—",
-     ["触及上轨", "上轨", "偏强", "中性", "偏弱", "下轨", "触及下轨", "—"]),
-] + [
-    (f"轴·{label}",
-     (lambda ax: (lambda r: "确认" if (r.get("resonance_axes") or {}).get(ax) else "未确认"))(ax),
-     ["确认", "未确认"])
-    for ax, label in AXIS_LABELS.items()
-]
-
 
 def bucket_stats(rows: List[dict], key_fn, order: List[str],
                  min_n: int, cost: float) -> List[dict]:
@@ -332,7 +573,7 @@ def bucket_stats(rows: List[dict], key_fn, order: List[str],
             "n": len(items),
             "win_rate": round(wins / len(items) * 100, 1),
             "ci": round(win_ci_half(wins, len(items)), 1),
-            "small": len(items) < _SMALL_N,
+            "small": len(items) < 50,
             "avg_ret": round(statistics.mean(rets), 3),
             "med_ret": round(statistics.median(rets), 3),
             "avg_mfe": round(statistics.mean([x["mfe"] for x in items]), 3),
@@ -343,11 +584,11 @@ def bucket_stats(rows: List[dict], key_fn, order: List[str],
 
 # --------------------------------------------------------------- 输出
 
-def print_baseline(rows: List[dict], horizon: int, cost: float) -> None:
+def print_baseline(rows: List[dict], horizon: int, cost: float) -> dict:
     print(f"\n[基准] 前向 {horizon} 分钟，样本 {len(rows)}")
     if not rows:
         print("  暂无可用样本")
-        return
+        return {}
     rets = [r["dir_ret"] for r in rows]
     wins = sum(1 for r in rows if r["dir_ret"] >= cost)
     lo, hi = wilson_ci(wins, len(rows))
@@ -364,6 +605,13 @@ def print_baseline(rows: List[dict], horizon: int, cost: float) -> None:
             print(f"    {label}: n={len(sub)}"
                   f" 胜率{w / len(sub) * 100:.1f}%（95%CI {l:.1f}~{h:.1f}%）"
                   f" 平均{statistics.mean([r['dir_ret'] for r in sub]):+.3f}%")
+    return {
+        "n": len(rows),
+        "win_rate": round(wins / len(rows) * 100, 1),
+        "win_ci95": [round(lo, 1), round(hi, 1)],
+        "avg_ret": round(statistics.mean(rets), 3),
+        "med_ret": round(statistics.median(rets), 3),
+    }
 
 
 def print_coverage(rows: List[dict], events: int, cost: float) -> tuple:
@@ -385,18 +633,15 @@ def print_coverage(rows: List[dict], events: int, cost: float) -> tuple:
 
 
 def print_sufficiency(rows: List[dict], events: int, trading_days: int,
-                      bucket_tables: Dict[str, List[dict]]) -> dict:
+                      bucket_tables: Dict[str, List[dict]], src: Source) -> dict:
     """对照样本门槛给出「够不够调权重」的明确结论。"""
     n = len(rows)
     day_ok = trading_days >= _MIN_TRADING_DAYS
-    ev_ok = events >= _MIN_EVENTS
-    # 关键子组：真正要拿来下结论的高价值桶必须各自够量——
-    # 共振 4+（信号质量）与满足度 70+（概率门槛）。密集桶（3 / 50-69）够量无意义。
-    required = [("多重共振", "4+"), ("条件满足度", "70+")]
+    ev_ok = events >= src.min_events
     key_buckets, missing = [], []
-    for title, bucket in required:
+    for title, bucket in src.key_buckets:
         match = next((b for b in bucket_tables.get(title, []) if b["bucket"] == bucket), None)
-        if match and match["n"] >= _MIN_BUCKET_N:
+        if match and match["n"] >= src.min_bucket_n:
             key_buckets.append(f"{title}·{bucket}(n={match['n']})")
         else:
             have = match["n"] if match else 0
@@ -408,15 +653,15 @@ def print_sufficiency(rows: List[dict], events: int, trading_days: int,
     print("\n[样本充分性]")
     print(f"    {mark(day_ok)} 交易日 {trading_days}/{_MIN_TRADING_DAYS}"
           f"（需跨 ≥2 种行情 regime）")
-    print(f"    {mark(ev_ok)} 原始事件 {events}/{_MIN_EVENTS}")
+    print(f"    {mark(ev_ok)} 原始事件 {events}/{src.min_events}")
     if sub_ok:
         print(f"    ✅ 关键子组够量: {', '.join(key_buckets)}")
     else:
-        print(f"    ❌ 关键子组未达 n≥{_MIN_BUCKET_N}: {', '.join(missing)}")
+        print(f"    ❌ 关键子组未达 n≥{src.min_bucket_n}: {', '.join(missing)}")
     if ok:
         print("    结论: 样本基本够，可开始评估因子权重调整")
     else:
-        print("    结论: 样本不足，勿据此调 t0_monitor 评分权重（继续每日收盘后跑）")
+        print("    结论: 样本不足，勿据此调评分权重（继续每日收盘后跑）")
     return {
         "sufficient": ok,
         "trading_days": trading_days,
@@ -429,10 +674,11 @@ def print_sufficiency(rows: List[dict], events: int, trading_days: int,
     }
 
 
-def print_bucket_tables(rows: List[dict], min_n: int, cost: float) -> Dict[str, List[dict]]:
+def print_bucket_tables(rows: List[dict], min_n: int, cost: float,
+                        groups: list) -> Dict[str, List[dict]]:
     print("\n[因子分组] 胜率 ±95%CI / 平均方向收益（⚠ = n<50 小样本，结论不可靠）")
     tables: Dict[str, List[dict]] = {}
-    for title, key_fn, order in GROUPS:
+    for title, key_fn, order in groups:
         print(f"\n  {title}")
         print(f"    {'分组':<10}{'n':>5}{'胜率%':>8}{'±pp':>6}{'平均收益%':>10}"
               f"{'中位%':>9}{'MFE%':>8}{'MAE%':>8}")
@@ -450,32 +696,12 @@ def print_bucket_tables(rows: List[dict], min_n: int, cost: float) -> Dict[str, 
     return tables
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="做T信号事件因子回测")
-    ap.add_argument("--file", default=str(EVENTS_PATH), help="事件 jsonl 路径")
-    ap.add_argument("--outcomes", default=str(OUTCOMES_PATH), help="收益标签缓存路径")
-    ap.add_argument("--horizon", type=int, default=30, choices=list(_ALL_HORIZONS),
-                    help="报告用前向窗口（分钟），默认 30；15/30/60 标签都会持久化")
-    ap.add_argument("--cost", type=float, default=0.2,
-                    help="胜率门槛：方向收益≥该值算胜，默认 0.2%%")
-    ap.add_argument("--min-n", type=int, default=3, help="分桶最少样本数，默认 3")
-    ap.add_argument("--rebuild", action="store_true",
-                    help="忽略已有标签缓存，重新计算（结果仍会写回缓存）")
-    ap.add_argument("--no-persist", action="store_true", help="只回测，不写收益标签缓存")
-    ap.add_argument("--json", action="store_true", help="额外提示 JSON 结果路径")
-    args = ap.parse_args()
+# --------------------------------------------------------------- 主流程
 
-    events = load_events(Path(args.file))
-    if not events:
-        print(f"暂无信号事件：{args.file}")
-        print("事件由做T监控线程（T0MonitorThread）在信号触发时追加，需先重启监控开始积累。")
-        return
-
-    outcomes_path = Path(args.outcomes)
-    stored = {} if args.rebuild else load_outcomes(outcomes_path)
-
-    bars_cache: Dict[str, Optional[list]] = {}
-    new_records: List[dict] = []
+def compute_labels(src: Source, events: List[dict], stored: Dict[str, dict],
+                   bars_cache: Dict[str, Optional[list]],
+                   new_records: List[dict]) -> dict:
+    """补算该来源缺失的收益标签（写入 new_records），返回统计。"""
     stats = {"cached": 0, "computed": 0, "expired": 0,
              "no_bars": 0, "pending": 0}
 
@@ -483,7 +709,7 @@ def main() -> None:
         code = ev.get("code")
         if not code:
             continue
-        need_any = any(outcome_key(ev, h) not in stored for h in _ALL_HORIZONS)
+        need_any = any(outcome_key(ev, h, src.key) not in stored for h in _ALL_HORIZONS)
         if not need_any:
             stats["cached"] += len(_ALL_HORIZONS)
             continue
@@ -493,7 +719,7 @@ def main() -> None:
         bars = bars_cache[code]
 
         for h in _ALL_HORIZONS:
-            k = outcome_key(ev, h)
+            k = outcome_key(ev, h, src.key)
             if k in stored:
                 continue
             if not bars:
@@ -515,7 +741,91 @@ def main() -> None:
                 continue
             new_records.append(_build_outcome(ev, h, metrics))
             stats["computed"] += 1
+    return stats
 
+
+def report_source(src: Source, events: List[dict], merged: Dict[str, dict],
+                  stats: dict, args) -> Optional[dict]:
+    """基于合并后的标签缓存，输出该来源的基准/覆盖/分桶/充分性报告。"""
+    print(f"\n{'═' * 96}")
+    print(f"  {src.label}  |  {src.note}")
+    print(f"  {src.path.name}  ({len(events)} 条事件)")
+    print(f"{'═' * 96}")
+    print(f"事件 {len(events)} 条 | 已缓存标签 {stats['cached']} | "
+          f"本次新算 {stats['computed']} | 待补窗口 {stats['pending']} | "
+          f"无K线 {stats['no_bars']} | 已过期 {stats['expired']}")
+
+    horizon = args.horizon
+    rows = [r for r in merged.values()
+            if r.get("source", "t0") == src.key
+            and r.get("horizon_min") == horizon and r.get("status") == "ok"]
+    print(f"报告窗口 {horizon} 分钟，可用样本 {len(rows)}")
+    if not rows:
+        print("（min5.duckdb 仅保留近 15 自然日；尾盘事件需次日收盘后再跑一次）")
+        return None
+
+    baseline = print_baseline(rows, horizon, args.cost)
+    trading_days, _by_date = print_coverage(rows, len(events), args.cost)
+    bucket_tables = print_bucket_tables(rows, args.min_n, args.cost, src.groups())
+    sufficiency = print_sufficiency(rows, len(events), trading_days,
+                                    bucket_tables, src)
+
+    return {
+        "label": src.label,
+        "path": src.path.name,
+        "note": src.note,
+        "horizon_min": horizon,
+        "events": len(events),
+        "samples": len(rows),
+        "trading_days": trading_days,
+        "sufficiency": sufficiency,
+        "label_stats": stats,
+        "baseline": baseline,
+        "buckets": bucket_tables,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="盘中信号统一回测（做T/日内顶底/盘中提醒）")
+    ap.add_argument("--source", default="all", choices=["all", *SOURCES.keys()],
+                    help="只回测某一类事件，默认 all")
+    ap.add_argument("--horizon", type=int, default=30, choices=list(_ALL_HORIZONS),
+                    help="报告用前向窗口（分钟），默认 30；15/30/60 标签都会持久化")
+    ap.add_argument("--cost", type=float, default=0.2,
+                    help="胜率门槛：方向收益≥该值算胜，默认 0.2%%")
+    ap.add_argument("--min-n", type=int, default=3, help="分桶最少样本数，默认 3")
+    ap.add_argument("--outcomes", default=str(OUTCOMES_PATH), help="收益标签缓存路径")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="忽略已有标签缓存，重新计算（结果仍会写回缓存）")
+    ap.add_argument("--no-persist", action="store_true", help="只回测，不写收益标签缓存")
+    ap.add_argument("--json", action="store_true", help="额外提示 JSON 结果路径")
+    args = ap.parse_args()
+
+    selected = list(SOURCES.values()) if args.source == "all" \
+        else [SOURCES[args.source]]
+
+    all_events: Dict[str, List[dict]] = {}
+    for src in selected:
+        all_events[src.key] = load_events(src)
+    if not any(all_events.values()):
+        print("暂无信号事件：" + ", ".join(str(s.path) for s in selected))
+        print("事件由监控线程/扫描脚本在信号触发时追加，需先运行监控开始积累。")
+        return
+
+    outcomes_path = Path(args.outcomes)
+    stored = {} if args.rebuild else load_outcomes(outcomes_path)
+    bars_cache: Dict[str, Optional[list]] = {}
+    new_records: List[dict] = []
+
+    # 1) 先补算四类来源的缺失标签（共享 K 线缓存与去重后的事件）
+    label_stats: Dict[str, dict] = {}
+    for src in selected:
+        if not all_events[src.key]:
+            continue
+        label_stats[src.key] = compute_labels(
+            src, all_events[src.key], stored, bars_cache, new_records)
+
+    # 2) 落盘，再并入本次报告（同日重跑时以先写入的缓存为准）
     if new_records and not args.no_persist:
         try:
             outcomes_path.parent.mkdir(parents=True, exist_ok=True)
@@ -524,51 +834,42 @@ def main() -> None:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except Exception as e:
             print(f"写收益标签缓存失败: {e}")
-
-    # 合并缓存 + 本次新算（同日重跑时以缓存为准）
     merged: Dict[str, dict] = dict(stored)
     for rec in new_records:
         merged.setdefault(rec["key"], rec)
 
-    horizon = args.horizon
-    rows = [r for r in merged.values()
-            if r.get("horizon_min") == horizon and r.get("status") == "ok"]
+    # 3) 分别出报告（各类语义不同，不混算）
+    results: Dict[str, dict] = {}
+    for src in selected:
+        if not all_events[src.key]:
+            continue
+        res = report_source(src, all_events[src.key], merged,
+                            label_stats.get(src.key, {}), args)
+        if res is not None:
+            results[src.key] = res
 
-    print(f"事件 {len(events)} 条 | 已缓存标签 {stats['cached']} | "
-          f"本次新算 {stats['computed']} | 待补窗口 {stats['pending']} | "
-          f"无K线 {stats['no_bars']} | 已过期 {stats['expired']}")
-    print(f"报告窗口 {horizon} 分钟，可用样本 {len(rows)}"
-          f"（标签缓存：{outcomes_path.name}）")
-    if not rows:
-        print("（min5.duckdb 仅保留近 15 自然日；尾盘事件需次日收盘后再跑一次）")
-        return
+    # ---- 跨类汇总
+    if results:
+        print(f"\n{'═' * 96}")
+        print("  汇总：各类事件当前是否够样本")
+        print(f"{'═' * 96}")
+        print(f"  {'类别':<10}{'事件':>6}{'样本':>6}{'交易日':>7}{'胜率%':>8}"
+              f"{'平均%':>8}  结论")
+        for r in results.values():
+            s = r["sufficiency"]
+            base = r["baseline"]
+            verdict = "✅ 可看因子" if s["sufficient"] else "❌ 样本不足"
+            print(f"  {r['label']:<10}{r['events']:>6}{r['samples']:>6}"
+                  f"{r['trading_days']:>7}{base.get('win_rate', 0):>8.1f}"
+                  f"{base.get('avg_ret', 0):>8.3f}  {verdict}")
 
-    print_baseline(rows, horizon, args.cost)
-    trading_days, _by_date = print_coverage(rows, len(events), args.cost)
-    bucket_tables = print_bucket_tables(rows, args.min_n, args.cost)
-    sufficiency = print_sufficiency(rows, len(events), trading_days, bucket_tables)
-
-    base_wins = sum(1 for r in rows if r["dir_ret"] >= args.cost)
-    base_lo, base_hi = wilson_ci(base_wins, len(rows))
-    result = {
-        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "horizon_min": horizon,
-        "cost_pct": args.cost,
-        "events": len(events),
-        "samples": len(rows),
-        "trading_days": trading_days,
-        "sufficiency": sufficiency,
-        "label_stats": stats,
-        "baseline": {
-            "n": len(rows),
-            "win_rate": round(base_wins / len(rows) * 100, 1),
-            "win_ci95": [round(base_lo, 1), round(base_hi, 1)],
-            "avg_ret": round(statistics.mean([r["dir_ret"] for r in rows]), 3),
-            "med_ret": round(statistics.median([r["dir_ret"] for r in rows]), 3),
-        },
-        "buckets": bucket_tables,
-    }
     try:
+        result = {
+            "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "horizon_min": args.horizon,
+            "cost_pct": args.cost,
+            "sources": results,
+        }
         with open(OUT_PATH, "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
         if args.json:
