@@ -25,6 +25,7 @@
 输出: 分 6 段——基本信息 / 技术位与箱体阶段 / 支撑压力位明细 / 筹码分布 /
       自适应网格 / 是否适合网格。
 """
+import datetime
 import sys
 from pathlib import Path
 
@@ -68,15 +69,43 @@ def _ma(closes: list[float], n: int) -> float | None:
 
 
 def _read_local_bars(code: str, market: str, days: int) -> list[dict] | None:
-    """读本地 DuckDB v_daily_qfq（前复权日K + 成交额），不可用返回 None。
+    """读本地 DuckDB 前复权日K，不可用返回 None。
 
-    本地库只覆盖 A 股（5573 只，无 ETF）。ETF / 缺库 / 缺该标的时返回 None，
-    由调用方回退新浪 K 线（无成交额，用成交量近似筹码分布）。
+    个股走 data/market.duckdb（v_daily_qfq，含成交额）；ETF/LOF 走
+    data/etf_kline.duckdb（marketdb dump 无 ETF，由 tools/sync_etf_kline.py 另建；
+    只有成交量、无成交额，筹码分布退化为成交量近似）。缺库/缺该标的时返回 None，
+    由调用方回退远端 K 线。
     """
     try:
         import duckdb  # noqa: F401
     except Exception:
         return None
+
+    if code.startswith(("51", "56", "58", "15", "16", "18")):
+        db = _ROOT / "data" / "etf_kline.duckdb"
+        if not db.exists():
+            return None
+        try:
+            import duckdb as _duck
+            con = _duck.connect(str(db), read_only=True)
+            rows = con.execute(
+                "SELECT trade_date, open, high, low, close, volume "
+                "FROM etf_kline_daily WHERE code = ? AND market = ? "
+                "ORDER BY trade_date DESC LIMIT ?",
+                [code, market, days],
+            ).fetchall()
+            con.close()
+        except Exception:
+            return None
+        if not rows:
+            return None
+        rows = list(reversed(rows))  # 升序
+        return [
+            {"date": str(d)[:10], "open": o, "high": h, "low": l,
+             "close": c, "volume": v, "amount": None}
+            for d, o, h, l, c, v in rows
+        ]
+
     db = _ROOT / "data" / "market.duckdb"
     if not db.exists():
         return None
@@ -103,6 +132,38 @@ def _read_local_bars(code: str, market: str, days: int) -> list[dict] | None:
             "volume": v, "amount": t,
         })
     return bars
+
+
+def _append_today_bar(bars: list[dict], quote) -> None:
+    """本地日K缺当日 bar 时，用实时快照补一根（不参与筹码权重）。
+
+    仅在该日为 A 股交易日且已开盘（有开盘价）时补，避免盘前/休市把昨收
+    复制成一根假 bar。补出来的 bar 不填成交量/额，筹码分布按 0 权重跳过，
+    但均线/箱体/支撑压力能用到当日价格。
+    """
+    if not bars or quote is None or not quote.price or quote.price <= 0:
+        return
+    today = datetime.date.today()
+    if bars[-1]["date"] >= today.isoformat():
+        return
+    try:
+        from app import hithink
+        if not hithink.is_trading_day(today):
+            return
+    except Exception:
+        if today.weekday() >= 5:
+            return
+    if not quote.open or quote.open <= 0:
+        return
+    bars.append({
+        "date": today.isoformat(),
+        "open": quote.open,
+        "high": quote.high or quote.price,
+        "low": quote.low or quote.price,
+        "close": quote.price,
+        "volume": None,
+        "amount": None,
+    })
 
 
 def _chip_distribution(bars: list[dict], price: float,
@@ -449,9 +510,9 @@ def main():
     amplitude = quote.amplitude if quote else None
     live_name = (quote.name if quote and quote.name else "") or name
 
-    # ---- 2. 日K（本地 DuckDB 优先，含成交额；缺则新浪）----
+    # ---- 2. 日K（本地 DuckDB 优先，个股含成交额、ETF 为成交量；缺则远端）----
     bars = _read_local_bars(code, market, days)
-    amount_based = bool(bars)
+    from_local = bool(bars)
     if not bars:
         klines_raw = fetch_daily_hybrid(code, market, days=days)
         bars = [
@@ -459,6 +520,16 @@ def main():
              "close": k.close, "volume": k.volume, "amount": None}
             for k in klines_raw
         ]
+    _append_today_bar(bars, quote)
+
+    if bars and any(b.get("amount") for b in bars):
+        kline_src = "本地库·成交额"
+    elif from_local:
+        kline_src = "本地ETF库·成交量"
+    else:
+        kline_src = "新浪·成交量"
+    if from_local and bars and bars[-1]["date"] == datetime.date.today().isoformat():
+        kline_src += "+今日实时"
     if not bars:
         print("❌ 未能获取 K 线数据（本地 DuckDB + 新浪均失败），请检查代码或稍后重试。")
         return 1
@@ -496,7 +567,7 @@ def main():
     print(f"【1. 基本信息】{code} {live_name or ''}")
     print("=" * 72)
     print(f"  最新价 {f(price)}  涨跌幅 {fp(change_pct)}%  振幅 {f(amplitude)}%"
-          f"  |  K线 {len(bars)} 根（{'本地库·成交额' if amount_based else '新浪·成交量'}）")
+          f"  |  K线 {len(bars)} 根（{kline_src}）")
 
     print()
     print("=" * 72)
