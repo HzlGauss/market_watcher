@@ -330,6 +330,23 @@ def _fetch_minute_pooled(code: str, market: str, scale: int, days: int) -> list[
     return []
 
 
+def refresh_min5(code: str, market: str, days: int = 2) -> list[KlineData]:
+    """强制从远端重拉 5 分钟 K 并覆盖写回本地缓存（收盘后补最后一根 bar 用）。
+
+    与 ``fetch_historical_kline(..., scale=5)`` 的区别：后者先走
+    ``min5_local.try_read_fresh``，非交易时段只要「最后一根是今天」就直接返回缓存，
+    收盘 15:00 那根 bar 若当天没被扫描写入过就永远补不上（缓存不会自愈）。
+    本函数绕过该判定直接打远端，再按 INSERT OR REPLACE 覆盖，可修正残缺/遗漏的 bar。
+
+    远端全源不可用时返回空列表（不抛错），由调用方决定是否继续。
+    """
+    from app import min5_local
+    remote = _fetch_minute_pooled(code, market, 5, days)
+    if remote:
+        min5_local.write(code, market, remote)
+    return remote or []
+
+
 def _fetch_hk_daily_kline(code: str, days: int = 30) -> list[KlineData]:
     """港股日 K 线：腾讯 fqkline（前复权）→ AKShare 东财港股兜底。
 

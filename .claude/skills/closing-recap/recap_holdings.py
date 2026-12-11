@@ -5,6 +5,7 @@
 轻量版：不拉基本面/估值分位/研报/筹码（那些留给 stock-analysis 单只深挖），
 聚焦收盘复盘真正需要的三件事——今日涨跌、趋势阶段、主力资金方向。
 个股走「主力=超大单+大单」口径；ETF 走「主力净流入 + 净申赎」申赎口径（本地官方份额优先，妙想估算值兜底）。
+收盘后会自动补拉每只标的当日最后一根 5 分钟 K（15:00 收盘竞价），保证「分时量价」含收盘那根。
 
 用法:
     py .claude/skills/closing-recap/recap_holdings.py
@@ -13,7 +14,7 @@ import csv
 import re
 import sys
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # 强制 UTF-8 输出，避免 Windows 控制台中文乱码
@@ -419,6 +420,27 @@ def _today_snapshot(mx, code, name, market):
     price = _first_val(tables, "最新价", "收盘价")
     chg = _first_val(tables, "涨跌幅")
     return price, chg, "miaoxiang"
+
+
+def _refresh_close_bar(code, market, now=None, sleep_s=0.3):
+    """收盘后补拉当天最后一根 5 分钟 K（15:00 收盘竞价），再取分时量价。
+
+    `fetch_historical_kline(scale=5)` 收盘后会命中「最后一根是今天就用缓存」
+    （app/min5_local.try_read_fresh），15:00 那根若当天没有扫描恰好写入就永久
+    缺失，分时量价（放量滞涨/止跌）会少收盘那根。这里强制重拉覆盖修正。
+    仅沪深有分钟源（北交所/港股跳过）；收盘前不补（盘中那根本就在变，
+    由监控线程写入）；失败静默，不影响复盘。
+    """
+    if market not in ("SH", "SZ"):
+        return
+    now = now or datetime.now()
+    if now.hour < 15:  # 收盘前不补：最后一根还会变
+        return
+    try:
+        T.refresh_min5(code, market, 2)
+    except Exception:
+        pass
+    time.sleep(sleep_s)
 
 
 def _fetch_klines(code, market, days=60):
@@ -846,6 +868,7 @@ def main():
         # 分时量价（5 分钟 K 线 → 放量滞涨/量价配合），收盘复盘判当日派发/上方抛压
         vol_info = {"ok": False, "note": "无数据"}
         try:
+            _refresh_close_bar(code, market)  # 收盘后先补 15:00 那根，避免少最后一根
             time.sleep(0.3)  # 降低请求频率，避免新浪 456 限频
             min_klines = T.fetch_historical_kline(code, market, days=2, scale=5)
             vol_info = analyze_intraday_volume(min_klines)

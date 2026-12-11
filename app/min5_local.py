@@ -128,9 +128,16 @@ def try_read_fresh(code: str, market: str) -> Optional[list[KlineData]]:
         return None
 
     now = datetime.datetime.now()
-    # 盘中：最后 bar 距 now < 8 分钟算新鲜；午休（11:30-13:00）期间 11:30 的 bar 也算新鲜
+    # 盘中：缓存至少覆盖到「当前已完成的最后一根 5min bar」才算新鲜。
+    # 5min bar 以结束时间标注（09:35 的 bar 覆盖 09:30–09:35），故把 now 向下取整到 5 分钟
+    # 作为期望的最后一根；数据源有 0~60s 滞后，留 45s 余量。
+    # 不能只按「最后 bar 距 now < 8 分钟」判断新鲜——开盘若只在 09:35 落过一根竞价 bar，
+    # 到 09:41 仍会被判为新鲜，盘中信号便一直基于单根残缺数据（2026-12-11 实测：
+    # scan_intraday_top 在 09:40 读缓存只拿到 1 根 bar，顶部/底部雷达全部无输出）。
     if _is_trading_now(now):
-        if (now - last_dt).total_seconds() < 480:
+        floor5 = now.replace(second=0, microsecond=0) - datetime.timedelta(minutes=now.minute % 5)
+        expected = floor5 - datetime.timedelta(seconds=45)
+        if last_dt >= expected:
             return klines
         hm = now.hour * 60 + now.minute
         if 11 * 60 + 30 < hm < 13 * 60 and last_dt.hour * 60 + last_dt.minute >= 11 * 60 + 30:

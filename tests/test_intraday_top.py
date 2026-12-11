@@ -211,3 +211,42 @@ def test_min5_write_replaces_partial_bar(tmp_path, monkeypatch):
     assert rows[0].low == pytest.approx(99)
     assert rows[0].close == pytest.approx(99.1)
     assert rows[0].volume == pytest.approx(20)
+
+
+def test_min5_freshness_requires_latest_completed_bar(tmp_path, monkeypatch):
+    """回归：开盘只落过一根 09:35 bar 时，09:41 不能再判为新鲜，必须让调用方走远端补数。
+
+    旧实现按「最后 bar 距 now < 8 分钟」判新鲜，09:41 距 09:35 才 6 分钟 → 缓存被误判新鲜，
+    scan_intraday_top 盘中一直只读到 1 根 bar，顶部/底部雷达全部无输出。
+    """
+    pytest.importorskip("duckdb")
+    import datetime as _dt
+    from types import SimpleNamespace
+
+    from app import min5_local
+
+    monkeypatch.setenv("MIN5_DB_PATH", str(tmp_path / "min5_fresh.duckdb"))
+
+    class FakeDate(_dt.date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 11)
+
+    class FakeDatetime(_dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 11, 9, 41, 0)
+
+    monkeypatch.setattr(
+        min5_local,
+        "datetime",
+        SimpleNamespace(datetime=FakeDatetime, date=FakeDate, timedelta=_dt.timedelta),
+    )
+
+    first = KlineData(date="2026-12-11 09:35:00", open=1.0, high=1.01, low=0.99, close=1.0, volume=10)
+    min5_local.write("588200", "SH", [first])
+    assert min5_local.try_read_fresh("588200", "SH") is None  # 落后一根 → 强制远端
+
+    second = KlineData(date="2026-12-11 09:40:00", open=1.0, high=1.01, low=0.99, close=1.0, volume=10)
+    min5_local.write("588200", "SH", [second])
+    assert min5_local.try_read_fresh("588200", "SH") is not None  # 覆盖到 09:40 → 可用
