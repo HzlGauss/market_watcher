@@ -2141,8 +2141,6 @@ _MX_SECTOR_FALLBACK_LIST = [
     "通信设备", "软件开发", "计算机设备", "军工", "电力", "房地产", "钢铁",
     "有色", "煤炭行业", "石油石化", "基础化工", "食品饮料", "家电",
 ]
-# indicator -> 妙想逐日资金流累加天数（10日只有 6 天窗口，做 best-effort）
-_MX_SECTOR_FLOW_DAYS = {"今日": 1, "5日": 5, "10日": 10}
 
 
 def _sector_flow_cache_path() -> Path:
@@ -2220,10 +2218,12 @@ def _read_sector_flow_cache(indicator: str, sector_type: str) -> tuple[list[Sect
 def _fetch_sector_flow_miaoxiang(indicator: str = "5日") -> list[SectorFundFlow]:
     """妙想逐板块兜底：逐个查主流行业主力净流入，按净流入降序返回子集排名。
 
-    东财 push2 被 IP 封锁时，妙想走服务端转发（不受封锁）。单个板块查「X板块资金流向」
-    返回近 6 个交易日逐日主力净流入（returnSourceCode=INFLOWQ），按 indicator 累加
-    （今日=1 日，5日=5 日，10日=best-effort 6 日）。涨跌幅/净占比/最大股不在此接口内，
-    对应字段留空。需 .env 配置 MX_APIKEY，无 key 返回 []。
+    东财 push2 被 IP 封锁时，妙想走服务端转发（不受封锁）。注意妙想对「X板块资金流向」
+    （不带周期）返回的是 headName 标注区间（如 2026-12-04至2026-12-11）的**区间累计**，
+    rawTable 每个字段只有一个聚合值，并非逐日序列——原来按天切片会把「今日」错算成 6 日累计。
+    故这里按 indicator 显式指定查询口径：今日→「今日」、5日→「近5日」、10日→「近10日」，
+    返回的 vals 即该窗口合计，直接累加。涨跌幅/净占比/最大股不在此接口内，对应字段留空。
+    需 .env 配置 MX_APIKEY，无 key 返回 []。
     """
     import os
     from concurrent.futures import ThreadPoolExecutor
@@ -2233,12 +2233,14 @@ def _fetch_sector_flow_miaoxiang(indicator: str = "5日") -> list[SectorFundFlow
     if not keys:
         return []
     client = MXClient(keys)
-    days = _MX_SECTOR_FLOW_DAYS.get(indicator, 5)
+    # 按周期显式指定查询口径，避免「不带周期」查询返回区间累计被误当今日
+    _suffix = {"今日": "板块资金流向 今日", "10日": "板块近10日资金流向"}
+    q_suffix = _suffix.get(indicator, "板块近5日资金流向")
 
     def _query_one(sector: str) -> Optional[SectorFundFlow]:
         try:
             time.sleep(0.35)  # 降频，避免妙想限流
-            result = client.query(f"{sector}板块资金流向")
+            result = client.query(f"{sector}{q_suffix}")
             if not result or result.get("status") != 0:
                 return None
             dto_list = (
@@ -2259,9 +2261,10 @@ def _fetch_sector_flow_miaoxiang(indicator: str = "5日") -> list[SectorFundFlow
             vals = (dto.get("rawTable") or {}).get(inflow_code)
             if not isinstance(vals, list) or not vals:
                 return None
+            # vals 已是该周期窗口的合计（单元素），直接累加以兼容可能的多元素返回
             total = 0.0
             got = 0
-            for v in vals[:days]:
+            for v in vals:
                 n = _safe_float(v)
                 if n is None:
                     continue
