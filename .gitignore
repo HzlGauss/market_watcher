@@ -73,6 +73,7 @@ Thumbs.db
 # Project specific
 state/*.json
 state/*.jsonl
+state/*.jsonl.bak
 state/*.txt
 state/*.csv
 data/

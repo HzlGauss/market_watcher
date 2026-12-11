@@ -31,6 +31,7 @@
 用法:
     py .claude/skills/t0-query/backtest_t0_events.py                 # 四类全跑
     py .claude/skills/t0-query/backtest_t0_events.py --source top    # 只跑一类
+    py .claude/skills/t0-query/backtest_t0_events.py --refresh       # 先补当天最后一根 bar 再跑
     py .claude/skills/t0-query/backtest_t0_events.py [--horizon 30] [--cost 0.2]
                                                     [--min-n 3] [--rebuild] [--json]
 """
@@ -42,6 +43,7 @@ import json
 import math
 import statistics
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -69,6 +71,33 @@ _ALL_HORIZONS = (15, 30, 60)
 
 # 与 app/min5_local._RETENTION_DAYS 对齐：超过该天数的 5 分钟数据已被清理
 _RETENTION_DAYS = 15
+
+# 指数代码 → 市场：指数的 6 位代码会与个股/ETF 号段撞车，_detect_market 只按号段
+# 判市场会张冠李戴，回测便读到另一只标的的分钟 K，算出 ±99% 的假收益。
+#   - 399xxx：深证指数专用号段，无个股冲突 → 一律 SZ
+#   - 000xxx：沪市指数与深市个股同码（000852 既是 sh 中证1000 又是 sz 石化机械；
+#     000688 既是 sh 科创50 又是 sz 国城矿业），必须再用名称确认才认成沪市指数
+_SZ_INDEX_PREFIX = "399"
+_SH_INDEX_BY_NAME = {
+    "000001": "上证指数", "000016": "上证50", "000300": "沪深300",
+    "000905": "中证500", "000852": "中证1000", "000688": "科创50",
+    "000510": "A股", "000922": "中证红利",
+}
+
+
+def resolve_market(code, name: str = "") -> str:
+    """把事件里的代码解析成真正取分钟 K 的市场（指数按代码+名称双确认）。"""
+    code = str(code or "")
+    if code.startswith(_SZ_INDEX_PREFIX):
+        return "SZ"
+    index_name = _SH_INDEX_BY_NAME.get(code)
+    if index_name:
+        nm = str(name or "")
+        # 名称命中指数名（或含「指」）才认定为沪市指数，避免把 000001 平安银行当上证指数
+        if nm and (index_name in nm or nm in index_name or "指" in nm):
+            return "SH"
+    return _detect_market(code)
+
 
 # 样本充分性门槛：低于这些值前不要据此调评分权重
 _MIN_TRADING_DAYS = 20   # 需跨 ≥2 种行情 regime，约一个自然月
@@ -453,6 +482,56 @@ def load_outcomes(path: Path, source: Optional[str] = None) -> Dict[str, dict]:
     return out
 
 
+# --------------------------------------------------------------- 当日 K 线补拉
+
+def refresh_today_bars(all_events: Dict[str, List[dict]], sleep_s: float = 0.3) -> None:
+    """强制重拉「今天有事件」的标的 5 分钟 K，补上收盘那根 15:00 bar。
+
+    为什么需要：收盘后 `min5_local.try_read_fresh` 只要「最后一根是今天」就直接
+    返回缓存，15:00 那根若当天没有扫描恰好落在 15:00:00–15:00:59 写入，就会永久
+    缺失（缓存不会自愈），导致 14:55 之后的事件算不出 15 分钟前向标签。
+    本步骤直接打远端覆盖写回，静默容忍失败，不阻断回测。
+    """
+    today = _dt.date.today().isoformat()
+    codes: Dict[str, str] = {}
+    for events in all_events.values():
+        for ev in events:
+            code = ev.get("code")
+            if code and str(ev.get("date") or "") == today and code not in codes:
+                codes[str(code)] = resolve_market(code, ev.get("name"))
+    if not codes:
+        print("[刷新] 今天无事件标的，跳过 5 分钟 K 补拉")
+        return
+
+    # 分钟 K 源只有沪深：港股/北交所无数据，直接跳过（硬拉反而会误触腾讯限流）
+    skipped = [c for c, m in codes.items() if m not in ("SH", "SZ")]
+    codes = {c: m for c, m in codes.items() if m in ("SH", "SZ")}
+    if skipped:
+        print(f"[刷新] 跳过 {len(skipped)} 只无分钟源标的（港股/北交所）: {', '.join(skipped)}")
+    if not codes:
+        return
+
+    from app.technical import refresh_min5
+
+    print(f"[刷新] 补拉 {len(codes)} 只标的的当日 5 分钟 K（收盘最后一根 bar）…")
+    ok = no_data = 0
+    for code, market in codes.items():
+        try:
+            bars = refresh_min5(code, market, 2)
+        except Exception as e:  # 单只失败不影响整体
+            print(f"  {code} 刷新失败: {e}")
+            no_data += 1
+            continue
+        last = str(bars[-1].date) if bars else ""
+        if last.startswith(today):
+            ok += 1
+        else:
+            no_data += 1
+            print(f"  {code} 远端无当日数据（最后一根 {last or '—'}）")
+        time.sleep(sleep_s)
+    print(f"[刷新] 完成：{ok}/{len(codes)} 只已更新到当日，{no_data} 只无当日数据")
+
+
 # --------------------------------------------------------------- 单事件回测
 
 def _bar_dt(bar) -> Optional[datetime]:
@@ -462,8 +541,8 @@ def _bar_dt(bar) -> Optional[datetime]:
         return None
 
 
-def _load_bars(code: str) -> Optional[list]:
-    market = _detect_market(code)
+def _load_bars(code: str, name: str = "") -> Optional[list]:
+    market = resolve_market(code, name)
     return min5_local.read_history(code, market)
 
 
@@ -536,6 +615,7 @@ def _build_outcome(ev: dict, horizon: int, metrics: Optional[dict]) -> dict:
         "tag": ev.get("_tag"),
         "code": ev.get("code"),
         "name": ev.get("name"),
+        "market": ev.get("market") or resolve_market(ev.get("code"), ev.get("name")),
         "signal_type": ev.get("signal_type"),
         "date": ev.get("date"),
         "time": ev.get("time"),
@@ -715,7 +795,7 @@ def compute_labels(src: Source, events: List[dict], stored: Dict[str, dict],
             continue
 
         if code not in bars_cache:
-            bars_cache[code] = _load_bars(code)
+            bars_cache[code] = _load_bars(code, ev.get("name"))
         bars = bars_cache[code]
 
         for h in _ALL_HORIZONS:
@@ -754,6 +834,9 @@ def report_source(src: Source, events: List[dict], merged: Dict[str, dict],
     print(f"事件 {len(events)} 条 | 已缓存标签 {stats['cached']} | "
           f"本次新算 {stats['computed']} | 待补窗口 {stats['pending']} | "
           f"无K线 {stats['no_bars']} | 已过期 {stats['expired']}")
+    if stats["pending"]:
+        print("  ⚠ 待补窗口含两类：①收盘最后一根 15:00 bar 缺失 → 加 --refresh 重跑；"
+              "②尾盘事件前向窗口不跨交易日 → 永远补不上，15 天后标 expired")
 
     horizon = args.horizon
     rows = [r for r in merged.values()
@@ -761,7 +844,8 @@ def report_source(src: Source, events: List[dict], merged: Dict[str, dict],
             and r.get("horizon_min") == horizon and r.get("status") == "ok"]
     print(f"报告窗口 {horizon} 分钟，可用样本 {len(rows)}")
     if not rows:
-        print("（min5.duckdb 仅保留近 15 自然日；尾盘事件需次日收盘后再跑一次）")
+        print("（无可用样本：min5 无该标的数据，或事件早于 15 天保留窗口；"
+              "当天缺收盘 bar 时先加 --refresh 再跑）")
         return None
 
     baseline = print_baseline(rows, horizon, args.cost)
@@ -798,6 +882,8 @@ def main() -> None:
     ap.add_argument("--rebuild", action="store_true",
                     help="忽略已有标签缓存，重新计算（结果仍会写回缓存）")
     ap.add_argument("--no-persist", action="store_true", help="只回测，不写收益标签缓存")
+    ap.add_argument("--refresh", action="store_true",
+                    help="回测前先强制补拉今日事件标的的 5 分钟 K（补收盘最后一根 bar，需联网）")
     ap.add_argument("--json", action="store_true", help="额外提示 JSON 结果路径")
     args = ap.parse_args()
 
@@ -811,6 +897,9 @@ def main() -> None:
         print("暂无信号事件：" + ", ".join(str(s.path) for s in selected))
         print("事件由监控线程/扫描脚本在信号触发时追加，需先运行监控开始积累。")
         return
+
+    if args.refresh:
+        refresh_today_bars(all_events)
 
     outcomes_path = Path(args.outcomes)
     stored = {} if args.rebuild else load_outcomes(outcomes_path)

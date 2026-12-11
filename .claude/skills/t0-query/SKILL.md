@@ -15,7 +15,7 @@ py .claude/skills/t0-query/query_t0.py 600519     # 查单个标的详情
 py .claude/skills/t0-query/query_t0.py 茅台       # 支持名称/代码模糊匹配
 
 # 统一事件回测（做T + 日内顶底 + 盘中提醒，一次全跑）
-py .claude/skills/t0-query/backtest_t0_events.py --horizon 30
+py .claude/skills/t0-query/backtest_t0_events.py --refresh --horizon 30
 py .claude/skills/t0-query/backtest_t0_events.py --source top   # 只跑某一类
 ```
 
@@ -55,8 +55,10 @@ py .claude/skills/t0-query/backtest_t0_events.py --source top   # 只跑某一�
 
 - 每条事件的 **15/30/60 分钟**前向收益标签追加到 `state/t0_event_outcomes.jsonl`，之后优先读缓存、只补算新事件/新窗口；因子字段一并存进标签，事件日志将来被清理也能分组。
 - 标签带 `source` 字段；`t0` 沿用老键格式以兼容历史缓存，其余来源键加 `source|...|tag` 前缀防撞。
-- 因此**建议每个交易日收盘后（15:10 之后）跑一次**：不是每天看结论，而是把当天可算的标签落下来；尾盘事件的 60 分钟窗口会在次日自动补齐。
-- 已超出 min5 保留窗口且无法补算的事件会被标记 `status=expired`，不再重复重试。
+- 因此**建议每个交易日 15:05 之后带 `--refresh` 跑一次**：不是每天看结论，而是把当天可算的标签落下来。
+- **收盘那根 15:00 bar 有个坑**：非交易时段 `min5_local.try_read_fresh` 只要「最后一根是今天」就直接返回缓存、不再补拉；若当天没有扫描恰好落在 15:00:00–15:00:59 写入，这根 bar 就永久缺失（缓存不自愈），14:55 之后的事件会算不出 15/30 分钟标签。`--refresh` 会先强制重拉「今天有事件」的沪深标的 5 分钟 K 并覆盖写回，再跑回测。盘后固定价格交易（15:05–15:30）不产生分钟 K、成交价即收盘价，**等 15:30 没有意义**。
+- 尾盘事件（约 14:45 后）的前向窗口**不跨交易日**，凑不齐就永远补不上，15 天后会被标记 `status=expired`；这类样本天然偏少，与跑的时间和 `--refresh` 无关。
+- 已超出 min5 保留窗口且无法补算的事件同样标 `status=expired`，不再重复重试。
 
 ### 样本充分性（别用小样本调权重）
 

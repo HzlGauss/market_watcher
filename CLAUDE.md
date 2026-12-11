@@ -155,8 +155,8 @@ py .claude/skills/close-drift/scan_close_drift.py [板块/行业|代码列表] [
 # Query current T+0 signal snapshot (做T信号快照查询：某标的最新买/卖挂单价 + 支撑压力)
 py .claude/skills/t0-query/query_t0.py [代码]
 
-# Unified intraday signal backtest (盘中信号统一回测：做T/日内顶底/盘中提醒四类事件一次跑，分区因子分桶胜率；标签持久化，建议每日收盘后跑)
-py .claude/skills/t0-query/backtest_t0_events.py [--source all|t0|top|bottom|alert] [--horizon 30] [--min-n 3] [--rebuild]
+# Unified intraday signal backtest (盘中信号统一回测：做T/日内顶底/盘中提醒四类事件一次跑，分区因子分桶胜率；标签持久化，建议每日 15:05 后带 --refresh 跑以补齐收盘最后一根 5 分钟 bar)
+py .claude/skills/t0-query/backtest_t0_events.py [--source all|t0|top|bottom|alert] [--horizon 30] [--min-n 3] [--rebuild] [--refresh]
 
 # Query intraday alert journal (盘中信号日志：资金流转向/峰谷折返/量价背离/加减仓，支持按标的/类别/日期/最近N天)
 py .claude/skills/intraday-alerts/query_intraday_alerts.py [代码/名称] [--type 转向|峰谷|背离|加减仓] [--date YYYY-MM-DD] [--days N] [--latest] [--asc]
