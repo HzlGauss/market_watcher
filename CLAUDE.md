@@ -113,6 +113,9 @@ py tools/sync_etf_kline.py status   # 落盘状态
 py tools/sync_etf_share.py full [--days 250]     # 全历史回填最近 N 交易日（两市逐日，免费无 key）
 py tools/sync_etf_share.py daily [--days 5]      # 收盘后增量（沪市逐日 + 深市日频，两市自愈最近 N 日）
 py tools/sync_etf_share.py status [代码...]       # 落盘状态 + 最新净申赎
+
+# Holdings ETF panorama (持仓ETF全景：折溢价+估值分位+五档资金流+净申赎+近N日趋势 单表)
+py .claude/skills/etf-holdings/query_etf_holdings.py [趋势天数]
 py tools/sync_etf_share.py net <代码> [--days N]  # 单只 ETF 近 N 日净申购/净赎回序列
 
 # Bottoming scan (磨底：止跌横盘缩量打底阶段扫描)
@@ -200,6 +203,7 @@ py tools/local_query.py <代码> [名称] [日K天数]
 | 当日资金流（五档净流入时序） | `data/fund_flow_intraday.duckdb` | `app/intraday_store.latest_snapshot(code)` |
 | 5分钟K（保留15自然日） | `data/min5.duckdb` | `app/min5_local.read_history(code, market)` |
 | ETF份额（官方盘后申赎口径：沪市逐日精确 + 深市快照T+1推断） | `data/etf_share.duckdb` | `app/etf_share_local.net_subscribe(code, days)`（净申赎=当日-上日份额） |
+| ETF五档资金流 + 估值分位（盘后落库缓存） | `data/etf_metrics.duckdb` | `app/etf_metrics_cache`（盘后读缓存、盘中实时；主菜单E/etf-holdings skill 共用） |
 | 行业景气落库 | `data/sector_beta.duckdb` | sector-beta skill |
 
 一键查全部：`py tools/local_query.py <代码> [名称] [日K天数]`。三张报表同步到最新报告期、估值逐日同步到当日，故「净利同比 / PB分位」这类对比先跑本地，别去 WebSearch。
@@ -232,6 +236,7 @@ py tools/local_query.py <代码> [名称] [日K天数]
 - **`support-box`** — 强支撑+箱体极低位选股扫描：输入板块/行业，解析成分股池，逐股**只按「箱体极低位 + 到达强支撑」这一个维度**检测打分，输出已跌到近期箱体极低位、且紧贴下方强支撑位的候选。用户问「XX 板块里有没有跌到箱体底部、紧贴强支撑的票」「哪些票到了强支撑位 + 箱体下沿」时使用。纯技术维度筛选，不含基本面/缩量/超卖；需叠加左侧逻辑走 `left-side`。核心不依赖 `MX_APIKEY`。详见 `.claude/skills/support-box/SKILL.md`。
 - **`td-sequential`** — 序列九转（汤姆·迪马克 TD Sequential）：对单标的或批量标的按「收盘价 vs 4 根前收盘价」连续计数到 9，判断「序列低9（潜在见底/左侧埋伏）」或「序列高9（潜在见顶/减仓回避）」，附倒计时13（简化）+ 支撑/均线参考。ETF 与个股通用（个股走 market.duckdb、ETF 走 etf_kline.duckdb）。用户问「XX 是不是序列低9/低九」「XX 九转到几了」「XX 有没有见底/见顶信号」「哪些票到低9/高9了」「用九转/迪马克序列扫一下」时使用。`scan_td.py` 支持持仓/板块/白名单/代码列表，`--sell` 扫高9。纯价格型逆势衰竭指标，非独立买卖信号，须叠加支撑/缩量/企稳/趋势确认。详见 `.claude/skills/td-sequential/SKILL.md`。
 - **`etf-screen`** — 全市场 ETF 多维度筛选：按「规模+流动性（硬门槛）→ 动量+趋势 → 估值分位 → 资金流+份额」四维打分，输出候选排名，支持按类型（宽基/行业/主题/债券/跨境/商品/货币）或跟踪方向（半导体/医药/沪深300...）过滤。用户问「有哪些 ETF 值得买/关注」「帮我筛 ETF」「ETF 选哪只」「XX 方向哪个 ETF 好」「有没有低估/资金流入的 ETF」时使用。免费层（东财快照+新浪K线）不依赖 `MX_APIKEY`，估值分位/净申购额走妙想。详见 `.claude/skills/etf-screen/SKILL.md`。
+- **`etf-holdings`** — 持仓 ETF 全景表：读 holdings.csv 里所有场内 ETF，汇总「折溢价（同花顺官方净值 vs 收盘价）+ 估值分位（跟踪指数3年PE分位，妙想）+ 五档资金流（主力/超大/大/中/小，妙想）+ 净申赎（交易所官方份额差，本地 etf_share.duckdb）+ 近N日趋势（N日主力合计 + 连续申购/赎回天数）」到一张表。用户问「我的持仓 ETF 现在什么情况」「持仓 ETF 今天资金流/申赎如何」「哪些持仓 ETF 在溢价/低估/主力流出」「持仓 ETF 全景/汇总表」「持仓ETF资金+申赎一起看」时使用。复用 `tools/etf_premium.py` 组件，与主菜单 E（持仓ETF全景）共用同一份逻辑。详见 `.claude/skills/etf-holdings/SKILL.md`。
 - **`market-watch`** — 大盘盯盘：拉 8 大核心指数实时行情 + 近 60 日位置 + 全市场广度（涨跌家数/成交额/涨跌停）+ 行业/概念板块领涨领跌 + 两融余额（替代已停披露的北向资金），判断当前大盘强弱与进攻/防守。用户问「今天大盘怎么样」「大盘强不强」「现在该进攻还是防守」「指数什么位置」「市场广度/情绪如何」时使用。全部不依赖 `MX_APIKEY`。详见 `.claude/skills/market-watch/SKILL.md`。
 - **`limit-analysis`** — 涨跌停深度分析：拉最近交易日涨停池/炸板池/跌停池，算涨停梯队（连板高度分层）、炸板率、封单额 TOP、题材归类、跌停池，判断短线情绪周期与主线题材。涨跌停用同花顺/东财精确口径（10%/20%/ST 5%），非 9.9% 近似。用户问「今天多少涨停/跌停」「涨停梯队/连板高度」「炸板率」「谁在涨停、什么题材」「短线情绪怎么样」「空间板是谁」时使用。同花顺主源 + akshare 兜底（无 key 需 `pip install akshare`）。详见 `.claude/skills/limit-analysis/SKILL.md`。
 - **`auction`** — 早盘竞价雷达：拉全市场短线风向标竞价基准 + 自选/持仓/指定板块个股集合竞价快照，算竞价涨跌幅/量比/竞价换手/昨量比/未匹配量，输出「高开强势/低开弱势」分层。用户问「今天竞价怎么样」「早盘竞价强弱」「XX 竞价高开/低开」「竞价能不能追/要不要竞价卖」「竞价情绪怎么样」时使用。仅支持 A 股（自动过滤 ETF/基金），需 `HITHINK_FINANCE_API_KEY`，不依赖 `MX_APIKEY`。详见 `.claude/skills/auction/SKILL.md`。

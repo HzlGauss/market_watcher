@@ -29,6 +29,7 @@ from __future__ import annotations
 import csv
 import sys
 from pathlib import Path
+from typing import Optional
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -309,9 +310,21 @@ def _query_pct(mx, index_name):
 
 
 def _valuation_pct(mx, helpers, code, name):
-    """跟踪指数 PE 历史分位（0~100，越低越便宜）。失败/未识别返回 None。"""
+    """跟踪指数 PE 历史分位（0~100，越低越便宜）。失败/未识别返回 None。
+
+    **盘后缓存优先**：已定盘交易日先读 data/etf_metrics.duckdb；未命中/盘中再查妙想，
+    定盘后落库，供主菜单 E / skill 共享。
+    """
     if mx is None or code in _VALUATION_DISABLED:
         return None
+
+    from app import etf_metrics_cache as cache
+    settled = cache.settled_trade_date()
+    if settled and cache.should_use_cache():
+        cached = cache.get_valuation(code, settled)
+        if cached is not None:
+            return cached
+
     index_name = _INDEX_OVERRIDE.get(code, "")
     if not index_name and helpers is not None:
         try:
@@ -320,7 +333,11 @@ def _valuation_pct(mx, helpers, code, name):
             index_name = ""
     if not index_name:
         return None
-    return _query_pct(mx, index_name)
+    pct = _query_pct(mx, index_name)
+    # 定盘后才落库（估值分位盘后发布；盘中查询是实时波动快照，不缓存）
+    if pct is not None and settled:
+        cache.put_valuation(code, settled, pct)
+    return pct
 
 
 # ---------------------------------------------------------------- 五档资金流（妙想）
@@ -330,19 +347,22 @@ _TIERS = (("主力净流入资金", "main"), ("超大单净流入资金", "super
           ("小单净流入资金", "small"))
 
 
-def _five_tier_flow(mx, code: str, name: str):
-    """妙想近3日资金流 → 最新一档 {main,super,large,medium,small,date}（元）。失败 None。"""
-    if mx is None:
-        return None
-    q = (f"{code} {name} 近3日 资金流向 "
-         f"主力净流入 超大单净流入 大单净流入 中单净流入 小单净流入").strip()
-    try:
-        tables = mx.query_structured(q)
-    except Exception:
-        return None
+def _parse_flow_tables(tables, code: str) -> list[dict]:
+    """把妙想返回的多张表解析成「按日期倒序」的资金流序列 [{date,main,super,...}]（元）。
 
-    best_date, best_row = "", None
-    for t in tables:
+    妙想对一只 ETF 会返回多张表，其中可能混入「不同基金」的表（如查 510500 会带出
+    159500 富国中证500ETF，日期相同、同样有主力净流入列）。只保留 code 匹配请求代码
+    的表，避免把别的基金的资金流串进来；一张都不匹配时才回退全部表（旧行为兜底）。
+    """
+    def _code_match(t) -> bool:
+        tc = str(t.get("code", "") or "")
+        return bool(tc) and tc.startswith(code)
+
+    matched = [t for t in tables if _code_match(t)]
+    candidates = matched or tables
+
+    by_date: dict[str, dict] = {}
+    for t in candidates:
         for r in t.get("rows") or []:
             rr = {}
             for k, v in r.items():
@@ -351,18 +371,70 @@ def _five_tier_flow(mx, code: str, name: str):
                     k = k.split(")", 1)[1]
                 rr[k] = v
             d = _norm_date(rr.get("日期"))
-            if d and d > best_date:
-                best_date, best_row = d, rr
-    if best_row is None:
-        return None
-    out = {"date": best_date}
-    for col, key in _TIERS:
-        out[key] = _parse_amt(best_row.get(col))
-    if out.get("main") is None and (out.get("super") is not None or out.get("large") is not None):
-        out["main"] = (out.get("super") or 0.0) + (out.get("large") or 0.0)
-    if all(out.get(k) is None for _, k in _TIERS):
-        return None
-    return out
+            if not d:
+                continue
+            row = {"date": d}
+            for col, key in _TIERS:
+                row[key] = _parse_amt(rr.get(col))
+            if row["main"] is None and (row["super"] is not None or row["large"] is not None):
+                row["main"] = (row.get("super") or 0.0) + (row.get("large") or 0.0)
+            if row.get("main") is None and all(row.get(k) is None for _, k in _TIERS):
+                continue
+            by_date[d] = row
+    return sorted(by_date.values(), key=lambda x: x["date"], reverse=True)
+
+
+def _flow_series(mx, code: str, name: str, days: int = 3) -> list[dict]:
+    """近 days 日五档资金流（按日期倒序），**盘后缓存优先**。
+
+    - 已定盘交易日（当前 >= 今日/最近交易日 15:30）：先读 data/etf_metrics.duckdb 缓存，
+      命中且足够新则直接返回；未命中再查妙想，并把结果落库供主菜单 E / skill 共享。
+    - 盘中/未定盘：数据在变，绕过缓存直接实时查妙想（不写缓存，避免存入未定盘快照）。
+    查妙想失败时回退缓存（哪怕未定盘），保证尽量有数。
+    """
+    from app import etf_metrics_cache as cache
+
+    live_series: Optional[list[dict]] = None
+
+    # 1) 仅「非交易日 / 交易日盘后」才读缓存（盘中要实时，见 should_use_cache）
+    settled = cache.settled_trade_date()
+    if settled and cache.should_use_cache():
+        cached = cache.get_flow_series(code, days=max(days, 6))
+        if cached and cached[0]["date"] >= settled:
+            return cached[:days]
+
+    # 2) 实时查妙想（无 key 直接跳过）
+    if mx is not None:
+        q = (f"{code} {name} 近{max(days, 3)}日 资金流向 "
+             f"主力净流入 超大单净流入 大单净流入 中单净流入 小单净流入").strip()
+        try:
+            live_series = _parse_flow_tables(mx.query_structured(q), code)
+        except Exception:
+            live_series = None
+
+    # 3) 数据已定盘就把实时结果落库（主菜单 E / skill 下次秒回）。
+    #    判定：最新一条日期 <= 已定盘交易日 → 该数据不再变，可缓存。跨周末也能写入
+    #    （周六的 settled 回退到周五，周五数据已定盘）。
+    if live_series and settled and live_series[0]["date"] <= settled:
+        cache.put_flow_rows(code, live_series)
+
+    if live_series:
+        return live_series[:days]
+
+    # 4) 实时失败回退缓存（哪怕未定盘）
+    cached = cache.get_flow_series(code, days=max(days, 6))
+    if cached:
+        return cached[:days]
+    return []
+
+
+def _five_tier_flow(mx, code: str, name: str):
+    """近3日资金流的最新一档 {main,super,large,medium,small,date}（元）。失败 None。
+
+    盘后读缓存 / 盘中实时，见 `_flow_series`。
+    """
+    series = _flow_series(mx, code, name, days=3)
+    return series[0] if series else None
 
 
 # ---------------------------------------------------------------- 读取持仓 ETF
