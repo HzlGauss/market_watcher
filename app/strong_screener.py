@@ -515,7 +515,7 @@ def _llm_evaluate(
 ) -> str:
     """LLM（persona=strong_screener_analyst）对候选做综合评价
 
-    候选分批发给 LLM（每批 chunk_size 只）。当前模型 deepseek-v4-pro 为推理模型，
+    候选分批发给 LLM（每批 chunk_size 只）。推理模型（如 deepseek-v4-flash）
     会先消耗 token 生成 reasoning_content（思考），再输出 content（结论），
     故 max_tokens 需要给足、且对「空返回」做一次加大 token 的重试，避免
     单批被截断（finish_reason=length）或整批丢失。

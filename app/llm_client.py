@@ -203,8 +203,18 @@ class LLMClient:
             content, finish_reason = self._post_once(payload, headers, timeout)
             if content:
                 return content
-            # 截断(length)或HTTP错误(error)重试无益，直接放弃
-            if finish_reason in ("length", "error"):
+            if finish_reason == "error":
+                return None
+            if finish_reason == "length":
+                # 推理模型（如 deepseek-v4-flash）会先把 token 用在 reasoning_content 上，
+                # 预算不足时 content 为空即被截断。加大预算重试一次，而非直接放弃。
+                if attempt == 0:
+                    payload["max_tokens"] = min(max(max_tokens * 3, 1024), 8000)
+                    log.warning(
+                        f"LLM因长度截断无content，加大 max_tokens 至 "
+                        f"{payload['max_tokens']} 重试..."
+                    )
+                    continue
                 return None
             if attempt == 0:
                 log.warning("LLM返回空content，自动重试一次...")

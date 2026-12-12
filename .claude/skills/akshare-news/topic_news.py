@@ -9,10 +9,9 @@
     --important   只显示重要内容（important_flag 过滤）
     --all         沿游标翻页拉全量（默认只取首页 10 条）
 
-数据源: 同花顺 news/topic/hot-list（热门栏目 tab_id=1），需 HITHINK_FINANCE_API_KEY。
+数据源: 同花顺 news/topic/hot-list（cursor 游标分页），需 HITHINK_FINANCE_API_KEY。
 返回热门深度专题（标题/内容类型/跳转链接/置顶与重要标识/来源时间）。
 """
-import os
 import sys
 from pathlib import Path
 
@@ -32,9 +31,6 @@ try:
     load_env(_ROOT)
 except Exception:
     pass
-
-# 同花顺热门专题栏目 ID（tab_id），示例值已验证可用
-_HITHINK_TOPIC_TAB_ID = int(os.environ.get("HITHINK_TOPIC_TAB_ID", "1"))
 
 DEFAULT_LIMIT = 10
 _MAX_PAGES = 5  # --all 时的翻页上限，防无界循环
@@ -78,7 +74,7 @@ def _fetch_topics(limit, important, fetch_all):
     cursor = ""
     for _ in range(_MAX_PAGES):
         data = hithink.fetch_news_topic_hot_list(
-            _HITHINK_TOPIC_TAB_ID, cursor=cursor, limit=limit, important_only=important
+            cursor=cursor, limit=limit, important_only=important
         )
         if not data:
             break
@@ -119,7 +115,7 @@ def main():
         return 1
 
     rows = _render(items, len(items) if fetch_all else limit)
-    print(f"=== 热门深度专题（同花顺，tab_id={_HITHINK_TOPIC_TAB_ID}，"
+    print(f"=== 热门深度专题（同花顺，"
           f"{'重要' if important else '全部'}，共 {len(rows)} 条）===\n")
     for i, (title, typ, url, important_flag, pinned_flag, updated) in enumerate(rows, 1):
         flags = []

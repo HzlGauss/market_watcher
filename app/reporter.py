@@ -97,6 +97,16 @@ def _append_mx_analysis(data_lines: list[str], config: Config, items, quotes) ->
         data_lines.append("\n## 📌 标的消息面（妙想逐个检索）")
         data_lines.append(mx_news)
 
+    try:
+        from app.hithink import format_recent_notices
+
+        ths_notices = format_recent_notices(items, days=7)
+        if ths_notices:
+            data_lines.append("\n## 📋 近期重要公告（同花顺官方，近7日）")
+            data_lines.append(ths_notices)
+    except Exception:
+        pass
+
     mx_fund = fetch_holdings_fundamental(config, items)
     if mx_fund:
         data_lines.append("\n## 📊 标的体检（资金面+筹码+基本面）")

@@ -854,6 +854,21 @@ def main():
     else:
         print(f"\n  {event_empty}")
 
+    # 同花顺官方公告（普通 A 股，近 30 日；ETF 跳过）
+    if not is_etf:
+        try:
+            from app import hithink
+
+            notices = hithink.fetch_news_notice_list(code, market=market, limit=15,
+                                                     max_pages=2, since_days=30)
+        except Exception:
+            notices = []
+        if notices:
+            print("\n  官方公告（同花顺，近30日）:")
+            for r in notices[:8]:
+                d = str(r.get("date") or "")[:10]
+                print(f"  📋 ({d}) {str(r.get('title') or '').strip()[:50]}")
+
 
 if __name__ == "__main__":
     sys.exit(main())

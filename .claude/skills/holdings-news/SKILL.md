@@ -23,6 +23,7 @@ py .claude/skills/holdings-news/scan_holdings_news.py [小时]
 |---|---|---|
 | 妙想 `fin_search_structured`（主） | 新闻 + 公告 + 研报，含评级/机构/关联证券 | `.env` 配 `MX_APIKEY` |
 | akshare `stock_news_em`（兜底） | 妙想无结果时，拉东财个股新闻 | `pip install akshare` |
+| 同花顺 `news/notice/list`（公告补充） | 官方个股公告，按标题去重并入（弥补妙想/akshare 公告遗漏） | `HITHINK_FINANCE_API_KEY` |
 | DeepSeek `LLMClient`（判定） | 逐只判定利好/利空/中性 + 强度 + 关键事件 | `DEEPSEEK_API_KEY` |
 
 ## 脚本输出与解读

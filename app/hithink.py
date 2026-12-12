@@ -1337,15 +1337,75 @@ def fetch_news_article_detail(client_type: str, encoded_seq: str) -> dict:
                 {"client_type": client_type, "encoded_seq": encoded_seq}) or {}
 
 
+def fetch_news_notice_list(code: str, market: str = "", limit: int = 20,
+                           classify: str = "all", max_pages: int = 1,
+                           since_days: Optional[int] = None) -> list[dict]:
+    """个股公告列表（分页），返回 items 列表（seq/title/date/type/pc_url）。
+
+    每项 seq 可直接传给 fetch_news_notice_detail。首屏 ctime 传 "0"，
+    后续原样回传 next_ctime；items 为空数组表示没有更多。
+    since_days 给定时只保留最近 N 天（按公告 date），并在越过窗口后停止翻页。
+    """
+    params: dict = {"thscode": thscode(code, market), "classify": classify or "all",
+                    "limit": max(1, min(int(limit), 100)), "ctime": "0"}
+    cutoff = ""
+    if since_days and int(since_days) > 0:
+        cutoff = (datetime.now(_SH_TZ) - timedelta(days=int(since_days))).strftime("%Y-%m-%d")
+    items: list[dict] = []
+    for _ in range(max(1, int(max_pages))):
+        data = _get("/api/news/notice/list", params)
+        batch = list(data.get("items") or []) if data else []
+        stop = False
+        for it in batch:
+            d = str(it.get("date") or "").strip()
+            if cutoff and d and d < cutoff:
+                stop = True
+                continue
+            items.append(it)
+        nxt = data.get("next_ctime") if data else None
+        # 已翻到窗口外，或没有更多，停止
+        if stop or not batch or not nxt:
+            break
+        params["ctime"] = nxt
+    return items
+
+
 def fetch_news_notice_detail(seq: str) -> dict:
     """公告详情与结构化解读，返回原始 data（summary/monthly_report_interpretation）。"""
     return _get("/api/news/notice/detail", {"seq": seq}) or {}
 
 
-def fetch_news_topic_hot_list(tab_id: int, cursor: str = "", limit: int = 10,
+def format_recent_notices(items, days: int = 7, skip_markets=("HK",)) -> str:
+    """把一批标的的近期同花顺官方公告渲染成 Markdown 段（供报告/诊股复用）。
+
+    items: 含 code/name/market 属性的对象或 dict（Holding/WatchItem 等）。
+    仅普通 A 股（is_a_share_stock）查询；无 key 或全部无公告时返回空串。
+    """
+    from app.helpers import is_a_share_stock
+
+    lines: list[str] = []
+    for it in items:
+        code = str(getattr(it, "code", "") if not isinstance(it, dict) else it.get("code", "")).strip()
+        name = str(getattr(it, "name", "") if not isinstance(it, dict) else it.get("name", "")).strip()
+        market = str(getattr(it, "market", "") if not isinstance(it, dict) else it.get("market", "")).strip()
+        if not code or market in skip_markets or not is_a_share_stock(code, market):
+            continue
+        rows = fetch_news_notice_list(code, market=market, limit=10, max_pages=2, since_days=days)
+        if not rows:
+            continue
+        lines.append(f"### {name}({code})")
+        for r in rows[:5]:
+            d = str(r.get("date") or "")[:10]
+            ttl = str(r.get("title") or "").strip()
+            lines.append(f"- ({d}) {ttl}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def fetch_news_topic_hot_list(cursor: str = "", limit: int = 10,
                               important_only: bool = False) -> dict:
     """热门深度专题（cursor 分页），返回原始 data（items[]/next_cursor/has_more）。"""
-    params: dict = {"tab_id": int(tab_id), "limit": max(1, min(int(limit), 10))}
+    params: dict = {"limit": max(1, min(int(limit), 10))}
     if cursor:
         params["cursor"] = cursor
     if important_only:

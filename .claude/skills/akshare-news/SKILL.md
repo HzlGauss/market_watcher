@@ -76,6 +76,6 @@ py .claude/skills/akshare-news/topic_news.py --important   # 只看重要专题
 ## 注意事项
 
 - **依赖**：东财/新浪源 `pip install akshare`（无需 `MX_APIKEY`）；同花顺源需 `.env` 配置 `HITHINK_FINANCE_API_KEY`（可选，无 key 时对应段跳过/缺段）。
-- **同花顺栏目 ID**：快讯栏目 `tag_id`（默认 `21103`）与专题栏目 `tab_id`（默认 `1`）为同花顺资讯接口的栏目标识，默认值已验证可用；如需换栏目可用环境变量 `HITHINK_FLASH_TAG_ID` / `HITHINK_TOPIC_TAB_ID` 覆盖。
+- **同花顺快讯栏目 ID**：快讯栏目 `tag_id`（默认 `21103`）为同花顺资讯接口的栏目标识，默认值已验证可用；如需换栏目可用环境变量 `HITHINK_FLASH_TAG_ID` 覆盖。热门专题接口已改为 `cursor` 游标分页、不再接受 `tab_id`。
 - **与 news-search 的分工**：需要**研报评级 / 公告原文 / 机构观点 / 关联证券映射**时用 `news-search`（妙想）；需要**免费实时快讯 / 全球市场盘中消息 / 个股新闻 / 深度专题**时用本 skill。
 - **关键词过滤回退**：若关键词过滤后为空，脚本回退显示全部最新快讯（与 news-search 的窗口回退逻辑一致）。

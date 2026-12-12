@@ -14,6 +14,7 @@
 数据源:
     - 主：妙想 fin_search（新闻/公告/研报，含评级/机构，需 .env 配 MX_APIKEY）
     - 兜底：akshare 东财个股新闻 stock_news_em（免费，需 pip install akshare）
+    - 补充：同花顺官方公告 news/notice/list（需 HITHINK_FINANCE_API_KEY，按标题去重并入）
     判定：DeepSeek（LLMClient，需 DEEPSEEK_API_KEY）
 
 输出: 按信号强度排序的汇总表 + 每只票一句话判断，供 AI 转述给用户。
@@ -145,14 +146,45 @@ def _fetch_akshare_news(code):
     return items
 
 
+def _fetch_ths_notices(code, hours):
+    """同花顺官方公告列表（news/notice/list），按时间窗过滤，失败返回空列表。"""
+    try:
+        from app import hithink
+
+        days = int(round(hours / 24)) if hours else 7
+        rows = hithink.fetch_news_notice_list(code, limit=20, max_pages=2, since_days=days)
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        title = str(r.get("title") or "").strip()
+        if not title:
+            continue
+        out.append({
+            "title": title,
+            "content": "",
+            "date": str(r.get("date") or "").strip(),
+            "source": "同花顺公告",
+            "information_type": "ANNOUNCEMENT",
+        })
+    return out
+
+
 def _fetch_news(mx, code, name, hours):
-    """妙想为主，akshare 兜底，返回资讯 dict 列表（可能为空）。"""
+    """妙想为主，akshare 兜底；再补同花顺官方公告（按标题去重），返回资讯 dict 列表。"""
+    items = []
     if mx is not None and mx.available:
         items = mx.fin_search_structured(name, hours=hours)
         items = _filter_relevant(items, code, name)
-        if items:
-            return items
-    return _fetch_akshare_news(code)
+    if not items:
+        items = _fetch_akshare_news(code)
+    seen = {str(it.get("title") or "").strip() for it in items}
+    for n in _fetch_ths_notices(code, hours):
+        if n["title"] in seen:
+            continue
+        items.append(n)
+        seen.add(n["title"])
+    return items
 
 
 def _format_for_llm(name, items):
@@ -264,7 +296,7 @@ def main():
     window = f"最近{hours}小时" if hours else "最近7天"
     print("=" * 74)
     print(f"持仓个股消息面扫描 · 共 {len(holdings)} 只个股 · {window}")
-    print(f"数据源: 妙想(东财) 新闻/公告/研报 + akshare 兜底 · 判定: DeepSeek")
+    print(f"数据源: 妙想(东财) 新闻/公告/研报 + akshare 兜底 + 同花顺公告 · 判定: DeepSeek")
     print("=" * 74)
 
     results = []
@@ -307,6 +339,11 @@ def main():
         print(f"  {flag} {r['name']}({r['code']})  {r['direction']}·{r['strength']}（{r['n_news']}条）")
         if r["reason"]:
             print(f"      {r['reason']}")
+        notices = [it for it in r.get("_items", []) if it.get("source") == "同花顺公告"]
+        if notices:
+            for it in notices[:5]:
+                d = str(it.get("date") or "")[:10]
+                print(f"      📋 公告（{d}）{str(it.get('title', ''))[:46]}")
 
     # 判定失败的票，额外贴出原始资讯供人工判断
     failed = [r for r in results if r.get("_failed")]
