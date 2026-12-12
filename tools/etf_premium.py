@@ -246,6 +246,15 @@ _INDEX_OVERRIDE = {
     "159530": "中证机器人指数",          # 名称无「机器人」指数子串
     "513780": "中证港股通创新药指数",      # 景顺长城中证港股通创新药，追踪港股通创新药
     "589720": "中证生物医药指数",         # 代理：上证科创板创新药指数妙想不识别，用近似的生医(930726)参考
+    "512480": "中证全指半导体指数",       # 名称含「半导体」会被误映射到国证芯片，实际跟踪中证全指半导体
+}
+
+# 估值分位不展示（显示 —）的代码：名称含「芯片/半导体」会被推断成国证芯片，但真实
+# 跟踪的是科创芯片类指数，妙想查不到其 PE 历史百分位；用国证芯片近似会给出错误分位
+# （如 512480 真实~54% 却显示 2.9%），故不近似、直接留空。
+_VALUATION_DISABLED = {
+    "588200",   # 科创芯片ETF（嘉实上证科创板芯片，跟踪科创芯片）
+    "588710",   # 科创半导体设备ETF（华泰柏瑞上证科创板半导体材料设备）
 }
 
 
@@ -301,7 +310,7 @@ def _query_pct(mx, index_name):
 
 def _valuation_pct(mx, helpers, code, name):
     """跟踪指数 PE 历史分位（0~100，越低越便宜）。失败/未识别返回 None。"""
-    if mx is None:
+    if mx is None or code in _VALUATION_DISABLED:
         return None
     index_name = _INDEX_OVERRIDE.get(code, "")
     if not index_name and helpers is not None:
@@ -526,9 +535,10 @@ def cmd_holdings() -> int:
     # 打印
     hdr = (f"  {_pad('代码', 7)}{_pad('名称', 18)}{_pad('折溢价', 9, True)}"
            f"{_pad('估值分位', 9, True)}  {_pad('主力', 8, True)}{_pad('超大', 8, True)}"
-           f"{_pad('大', 8, True)}{_pad('中', 8, True)}{_pad('小', 8, True)}  净值日")
+           f"{_pad('大', 8, True)}{_pad('中', 8, True)}{_pad('小', 8, True)}  "
+           f"{_pad('资金流日', 10)}{_pad('净值日', 10)}")
     print(hdr)
-    print("  " + "-" * 92)
+    print("  " + "-" * 104)
 
     def _yi(v):
         return f"{v/1e8:+.2f}" if v is not None else "  --"
@@ -549,16 +559,19 @@ def cmd_holdings() -> int:
         val = vals.get(code)
         val_s = f"{val:.1f}" if val is not None else "  --"
         fl = flows.get(code) or {}
+        flow_date = fl.get("date") or "  --"
         cells = "".join(_pad(_yi(fl.get(k)), 8, True) for k in ("main", "super", "large", "medium", "small"))
         print(f"  {_pad(code, 7)}{_pad(name[:8], 18)}{_pad(prem_s, 9, True)}{_pad(val_s, 9, True)}  "
-              f"{cells}  {nav_date}")
+              f"{cells}  {_pad(flow_date, 10)}{_pad(nav_date, 10)}")
 
-    print("  " + "-" * 92)
+    print("  " + "-" * 104)
     print("  折溢价=收盘价 vs 同花顺官方单位净值（同日精确；带 * 表示本地收盘日≠净值日，滞后参考）")
     print("  估值分位=跟踪指数「3年市盈率」历史分位（越低越便宜；— = 指数未识别或无 MX_APIKEY）")
     if any(e["code"] == "589720" for e in etfs):
         print("  注：589720 科创创新药精确指数妙想不识别，估值分位用中证生物医药(930726)近似代参考")
-    print("  资金流=妙想最新交易日五档净流入（单位：亿元，+流入/-流出，主力=超大+大）")
+    print("  资金流=妙想五档净流入（单位：亿元，+流入/-流出，主力=超大+大；资金流日=该数据所属交易日，非当日注记）")
+    if any(e["code"] in _VALUATION_DISABLED for e in etfs):
+        print("  注：588200/588710 等科创芯片类指数妙想查不到 PE 历史百分位，估值分位显示 —（不用国证芯片近似，避免误判）")
     if mx is None:
         print("  ⚠️ 未配置 MX_APIKEY：估值分位/五档资金流未查，仅显示折溢价")
     return 0
