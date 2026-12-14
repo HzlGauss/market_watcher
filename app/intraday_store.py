@@ -177,6 +177,12 @@ def write_snapshot(code: str, name: str, detail, quote: Optional[dict] = None) -
     if detail is None:
         return
     q = quote or {}
+    # 腾讯行情缓存里的成交额字段单位是「万元」，统一换算成「元」落库，与
+    # main_net 等金额同口径；否则下游用 净流入/成交额 重算净占比会放大 1e4 倍
+    # （曾出现主力占比 -32396% 的离谱值）。
+    amount_yuan = q.get("amount")
+    if amount_yuan is not None:
+        amount_yuan *= 1e4
     try:
         with _lock:
             con = _connect()
@@ -205,7 +211,7 @@ def write_snapshot(code: str, name: str, detail, quote: Optional[dict] = None) -
                         q.get("price"),
                         q.get("pre_close"),
                         q.get("change_pct"),
-                        q.get("amount"),
+                        amount_yuan,
                         q.get("turnover_rate"),
                         q.get("volume_ratio"),
                         detail.main_pct,

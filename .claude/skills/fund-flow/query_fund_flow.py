@@ -452,9 +452,18 @@ def _intraday_rows(code: str) -> list[dict]:
             r["amount"] = px["amount"]
         if r.get("change_pct") is None and r.get("price") and pre_close:
             r["change_pct"] = (r["price"] / pre_close - 1) * 100
-        # 净占比统一用「净流入/累计成交额」重算：落库快照里的东财 f57 对 ETF 会给出离谱值
+        # 净占比统一用「净流入/累计成交额」重算：落库快照里的东财 f57 对 ETF 会给出离谱值。
+        # 兼容老快照：amount 曾按腾讯「万元」口径落库（现已改为元），直接重算会放大 1e4
+        # 倍（曾显示 -32396%），用「净占比绝对值不可能 >100%」判断并校正单位，仍异常则置空。
         if r.get("main_net") is not None and r.get("amount"):
-            r["main_pct"] = r["main_net"] / r["amount"] * 100
+            amount = r["amount"]
+            pct = r["main_net"] / amount * 100
+            if abs(pct) > 100:
+                fixed = r["main_net"] / (amount * 1e4) * 100
+                if abs(fixed) <= 100:
+                    amount, pct = amount * 1e4, fixed
+            r["amount"] = amount
+            r["main_pct"] = pct if abs(pct) <= 100 else None
     return rows
 
 

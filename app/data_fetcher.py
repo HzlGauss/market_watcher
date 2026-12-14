@@ -482,7 +482,9 @@ def fetch_fund_flow_intraday_series(code: str, market: str = "SH",
     Args:
         code: 股票/场内 ETF 代码
         market: 市场标识 (SH/SZ)
-        retries: 每个 host 的重试次数（盯盘主循环用 0 快速失败，skill 可给 1~2）
+        retries: 每个 host 的重试次数（盯盘主循环用 0 快速失败，skill 可给 1~2）。
+                 连接异常和「HTTP 200 但 klines 为空」都会消耗重试次数——东财对同一
+                 IP 是按请求随机断连/返回空的，单次请求成败约五五开，不重试会误判为无数据。
         timeout: 单次请求超时（秒）
 
     Returns:
@@ -502,21 +504,35 @@ def fetch_fund_flow_intraday_series(code: str, market: str = "SH",
         url = (f"{host}?secid={secid}"
                f"&fields1=f1,f2,f3&fields2={_STOCK_FLOW_FIELDS2}"
                f"&lmt=0&klt=1")
-        try:
+        for attempt in range(retries + 1):
             resp = None
-            for attempt in range(retries + 1):
-                try:
-                    resp = requests.get(url, timeout=timeout, headers=headers)
+            try:
+                resp = requests.get(url, timeout=timeout, headers=headers)
+            except Exception:
+                # 东财 push2 间歇性断连（RemoteDisconnected），退避重试后再换 host
+                if attempt >= retries:
                     break
-                except requests.exceptions.RequestException:
-                    if attempt >= retries:
-                        raise
-                    time.sleep(1.0 * (attempt + 1))  # 轻退避 1s/2s，避免加剧封禁
-            if resp is None or resp.status_code != 200:
+                time.sleep(1.0 * (attempt + 1) + random.random())
                 continue
-            data = resp.json().get("data")
+
+            if resp.status_code != 200:
+                if attempt >= retries:
+                    break
+                time.sleep(0.8 * (attempt + 1) + random.random())
+                continue
+
+            try:
+                data = resp.json().get("data")
+            except Exception:
+                data = None
             klines = (data or {}).get("klines")
             if not klines:
+                # 东财限频时常见「连接正常但 data/klines 为空」。旧实现对空结果
+                # 直接换 host、两次都空就整条序列丢失，落库退化成一两个点；
+                # 空结果同样属于随机失败，必须退避重试。
+                if attempt >= retries:
+                    break
+                time.sleep(0.8 * (attempt + 1) + random.random())
                 continue
 
             out: list[dict] = []
@@ -543,8 +559,9 @@ def fetch_fund_flow_intraday_series(code: str, market: str = "SH",
                 })
             if out:
                 return out
-        except Exception:
-            continue  # 该 host 失败，尝试下一个
+            if attempt >= retries:
+                break
+            time.sleep(0.5 + random.random())
 
     return None
 
@@ -571,14 +588,20 @@ def fund_flow_detail_from_series(series: Optional[list[dict]]) -> Optional[FundF
     return flow
 
 
-def _fetch_fund_flow_minute(code: str, market: str = "SH") -> Optional[FundFlowDetail]:
+def _fetch_fund_flow_minute(code: str, market: str = "SH",
+                            retries: int = 1) -> Optional[FundFlowDetail]:
     """获取个股当日实时资金流向明细（klt=1 分钟级序列的最后一根）
 
     交易时段返回当日实时累计值，收盘后返回当日收盘值（含全部 5 档分类）。
     相比日线 daykline（klt=101 只含已收盘交易日，交易时段会返回上一交易日数据），
     分钟级接口是「当日实时资金流」的正确数据源。
+
+    retries 透传给序列抓取：盯盘主循环已先试过两次序列，回退到本函数时给 0
+    以控制单个标的的请求数，避免封禁窗口里空转。
     """
-    return fund_flow_detail_from_series(fetch_fund_flow_intraday_series(code, market))
+    return fund_flow_detail_from_series(
+        fetch_fund_flow_intraday_series(code, market, retries=retries)
+    )
 
 
 def _is_hk(code: str, market: str = "") -> bool:
@@ -586,7 +609,8 @@ def _is_hk(code: str, market: str = "") -> bool:
     return market == "HK" or len(str(code).strip()) == 5
 
 
-def fetch_fund_flow_detail(code: str, market: str = "SH") -> Optional[FundFlowDetail]:
+def fetch_fund_flow_detail(code: str, market: str = "SH",
+                           minute_retries: int = 1) -> Optional[FundFlowDetail]:
     """获取个股当日资金流向明细（超大单/大单/中单/小单）
 
     数据源优先级：
@@ -600,6 +624,8 @@ def fetch_fund_flow_detail(code: str, market: str = "SH") -> Optional[FundFlowDe
     Args:
         code: 股票代码
         market: 市场标识 (SH/SZ)
+        minute_retries: 分钟级接口每个 host 的重试次数（东财空响应/断连都算失败）；
+                        盯盘主循环已先抓过序列，传 0 控制单标的请求量。
 
     Returns:
         FundFlowDetail 或 None（静默失败）
@@ -609,7 +635,7 @@ def fetch_fund_flow_detail(code: str, market: str = "SH") -> Optional[FundFlowDe
         return None
 
     # 优先分钟级实时接口（当日累计，交易时段/收盘后均返回当日数据）
-    minute_flow = _fetch_fund_flow_minute(code, market)
+    minute_flow = _fetch_fund_flow_minute(code, market, retries=minute_retries)
     if minute_flow is not None:
         return minute_flow
 
@@ -1591,17 +1617,23 @@ class BackgroundDataCache:
             if self._stop_event.is_set():
                 return
             code = item.code
-            # 先尝试一次拿当日全量 1 分钟序列（失败快、retries=0）
+            # 先尝试拿当日全量 1 分钟序列：retries=0 快速失败（东财对单个请求是按
+            # IP 随机断连/返回空，单次成败约五五开），失败后补一次「二抽」，
+            # 命中即把全天分钟序列落库；两次都空才走单点兜底。
             series = None
             try:
                 series = fetch_fund_flow_intraday_series(code, item.market, retries=0)
+                if not series:
+                    time.sleep(0.5 + random.random())
+                    series = fetch_fund_flow_intraday_series(code, item.market, retries=0)
             except Exception:
                 series = None
             if series:
                 detail = fund_flow_detail_from_series(series)
             else:
-                # 东财分钟序列不可用：单点明细（日线兜底）→ 妙想独立数据源
-                detail = fetch_fund_flow_detail(code, item.market)
+                # 东财分钟序列不可用：单点明细（日线兜底）→ 妙想独立数据源。
+                # minute_retries=0：上面已抽过两次序列，这里不再重复重试，控制请求量。
+                detail = fetch_fund_flow_detail(code, item.market, minute_retries=0)
                 if detail is None:
                     detail = fetch_fund_flow_miaoxiang(code, item.market, item.name)
             with self._lock:
@@ -1628,8 +1660,10 @@ class BackgroundDataCache:
                     pass  # 落库失败不影响盯盘主流程
             else:
                 consecutive_fail += 1
-                # 连续多只失败 → 判进入东财封禁窗口，本轮提前结束（避免空转加剧封禁）
-                if consecutive_fail >= 4:
+                # 连续多只失败 → 判进入东财封禁窗口，本轮提前结束（避免空转加剧封禁）。
+                # 阈值不能太低：失败多为随机断连，4 只连败就整轮终止会让队列后段标的
+                # 长期饿死（今日多只标的只有 1~2 条快照即由此而来），放到 8 更稳。
+                if consecutive_fail >= 8:
                     log.warning(f"资金流连续 {consecutive_fail} 只抓取失败，疑似东财 fflow 封禁窗口，本轮提前结束")
                     return
             time.sleep(2.0 + random.random() * 2.0)  # 请求间隔 2~4s 随机抖动，降低触发 IP 封禁概率
