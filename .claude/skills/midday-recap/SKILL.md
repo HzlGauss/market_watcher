@@ -13,18 +13,21 @@ description: 中午复盘。午间休市(11:30-13:00)对 holdings.csv 里 show_f
 
 ```bash
 py .claude/skills/midday-recap/midday_holdings.py
+py .claude/skills/midday-recap/midday_holdings.py --backfill   # 先把上午资金流补成 1 分钟全量
 ```
 
 **午间休市（11:30–13:00）跑**。脚本读 `holdings.csv` 里 `show_flow=1` 的标的，逐个打印紧凑复盘块 + 汇总表。
+
+`--backfill`：跑前先调 `tools/backfill_intraday_flow.py` 的回补逻辑，逐只向东财要「开盘至今每分钟」的资金流并落库（按分钟去重）。盯盘没开、东财限频导致落库稀疏时，上午主力/首→末转向会更完整；东财被封时自动逐只失败并提前收工，不阻断复盘（约每只 1~1.5s）。
 
 ## 数据源（本地优先，妙想兜底）
 
 | 字段 | 首选 | 兜底 | 说明 |
 |---|---|---|---|
 | 上午收盘价/涨跌幅 | 实时快照（新浪+腾讯 `fetch_quotes`） | 本地资金流快照 `price` → 妙想 | 午间取到的是 11:30 上午定盘 |
-| 上午主力净流入 | `data/fund_flow_intraday.duckdb` 最后一条（东财源，上午累计） | 妙想 | **须落库到 11:15 之后才用本地**；否则东财反爬中午停更、上午累计失真，回退妙想 |
+| 上午主力净流入 | `data/fund_flow_intraday.duckdb` 最后一条（东财源，上午累计；盯盘现为**东财 1 分钟序列**，取当日最后一分钟累计） | 妙想 | **须落库到 11:15 之后才用本地**；否则东财反爬中午停更、上午累计失真，回退妙想 |
 | 近5日累计 / 连续流入天数 | 妙想 | — | 本地无历史资金流（`push2his` 被 IP 封锁） |
-| 资金持续性 / 日内转向 | 本地 `data/fund_flow_intraday.duckdb` 逐日「首→末快照」序列 | — | 近 N 日正日占比 + 连续同向天数 + 当日首→末转向；个股与 ETF 通用。`_local_flow_daily` / `_flow_persistence`（recap_holdings.py）。ETF 妙想「今日主力」常返旧值，故 ETF 今日主力改本地序列优先 |
+| 资金持续性 / 日内转向 | 本地 `data/fund_flow_intraday.duckdb` 逐日「首→末」序列（东财 1 分钟粒度，盘中盯盘落库；收盘后可 `py tools/backfill_intraday_flow.py` 回补全天） | — | 近 N 日正日占比 + 连续同向天数 + 当日首→末转向；个股与 ETF 通用。`_local_flow_daily` / `_flow_persistence`（recap_holdings.py）。ETF 妙想「今日主力」常返旧值，故 ETF 今日主力改本地序列优先 |
 | ETF 净申赎 | 本地 `data/etf_share.duckdb`（份额变化，份） | 妙想周级「基金份额变化」（亿份，区间聚合） | 中午跑的是**上一交易日**份额（T+1 盘后发布，盘中无当日份额）；沪市官方精确、深市 `fund.szse.cn` 快照 T+1 推断（标注「深快照」）；深市快照不足两日回退妙想周级（标注「妙想周」）。**勿用妙想「净申购额估算值」（失真）**。先跑 `py tools/sync_etf_share.py daily` 落库 |
 | 技术面（均线/RSI/MACD/KDJ/箱体/阶段） | 本地 `data/market.duckdb` 日K + 远端补当日缺口 | 新浪 | `fetch_daily_hybrid` |
 | 大盘环境（指数/广度/情绪） | 新浪指数 + 东财 clist 广度 | — | 4 核心指数涨跌 + 涨跌家数/成交额/上涨占比 |

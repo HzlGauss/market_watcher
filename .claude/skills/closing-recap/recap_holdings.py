@@ -755,7 +755,39 @@ def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage
     print()
 
 
-def main():
+def backfill_intraday(items, sleep_s: float = 1.5) -> None:
+    """回补 show_flow=1 标的的当日资金流 1 分钟序列（--backfill 时调用）。
+
+    复用 tools/backfill_intraday_flow.py 的 backfill()：东财一次请求即拿回开盘至今
+    每一分钟，比盯盘 900s 采样完整；盘中缺档/未开盯盘的日子尤其实用。
+    东财被封时逐只失败、自动提前收工，原有落库不受影响；失败不阻断复盘。
+    """
+    codes = []
+    for it in items:
+        c = str(it.get("code") or "").strip()
+        if len(c) == 6 and c.isdigit():
+            codes.append((c, it.get("name") or ""))
+    if not codes:
+        return
+    try:
+        import importlib.util
+        p = _ROOT / "tools" / "backfill_intraday_flow.py"
+        spec = importlib.util.spec_from_file_location("_bf_intraday", p)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        print(f"回补资金流 1 分钟序列：{len(codes)} 只（东财逐只 1 次请求，间隔 {sleep_s:.1f}s）")
+        st = mod.backfill(codes, sleep_s=sleep_s)
+        print(f"回补完成：新增 {st['ok']} 只 / 已最新 {st['skipped']} 只 / 无数据 {st['fail']} 只"
+              + ("（东财封禁提前收工）" if st.get("aborted") else "")
+              + f"；写入 {st['new_rows']} 条分钟记录")
+    except Exception as e:
+        print(f"⚠️ 资金流回补失败（继续用现有落库）：{e}")
+    print()
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    do_backfill = "--backfill" in argv
     load_env(_ROOT)
     config = Config(_ROOT / "watchlist_config.json")
     api_keys = config.mx_apikeys
@@ -772,6 +804,10 @@ def main():
     print(f"收盘复盘：holdings.csv show_flow=1 共 {len(items)} 个标的")
     print(f"数据日期：{date.today().strftime('%Y-%m-%d')}（技术面日K基于本地 duckdb，可能不含当日 bar）")
     print()
+
+    # --backfill：先把当日资金流补成 1 分钟全量序列（盘中缺档/未开盯盘时尤其实用）
+    if do_backfill:
+        backfill_intraday(items)
 
     # 当日盘中提醒（资金流转向/峰谷折返/量价背离/加减仓），来自本地信号日志
     print_intraday_alerts([it["code"] for it in items], title="今日盘中信号提醒", until="15:00:59")

@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import date
 from pathlib import Path
 
 # 强制 UTF-8 输出（对齐各 skill 脚本，避免 Windows 控制台中文乱码）
@@ -146,25 +147,44 @@ def main() -> int:
         _section("当日资金流 (fund_flow_intraday)")
         try:
             with duckdb.connect(str(_FF), read_only=True) as con:
-                row = con.execute(
-                    "SELECT ts, main_net, super_large_net, large_net, medium_net, small_net, "
-                    "source, change_pct, turnover_rate, volume_ratio FROM fund_flow_intraday "
-                    "WHERE code=? ORDER BY ts DESC LIMIT 1", [bare],
-                ).fetchone()
-                seq = con.execute(
-                    "SELECT ts, main_net FROM fund_flow_intraday WHERE code=? "
-                    "ORDER BY ts", [bare],
-                ).fetchall()
-            if row:
+                # 先锁定展示哪一天：优先今日，今日无落库则回退最近交易日并明确标注
+                day = con.execute(
+                    "SELECT MAX(ts::date) FROM fund_flow_intraday "
+                    "WHERE code=? AND ts::date = CURRENT_DATE", [bare],
+                ).fetchone()[0]
+                if day is None:
+                    day = con.execute(
+                        "SELECT MAX(ts::date) FROM fund_flow_intraday WHERE code=?", [bare],
+                    ).fetchone()[0]
+                row = None
+                seq: list = []
+                if day is not None:
+                    # 东财 1 分钟序列的落库行只有 5 档净流入（price/change_pct 为 NULL），
+                    # 涨跌幅/换手/量比必须用 arg_max 取当日最近一个「有值」的快照，
+                    # 不能直接读末行（否则全是 --）。DuckDB 的 arg_max 会跳过 NULL。
+                    row = con.execute(
+                        "SELECT MAX(ts), arg_max(main_net, ts), arg_max(super_large_net, ts), "
+                        "arg_max(large_net, ts), arg_max(medium_net, ts), arg_max(small_net, ts), "
+                        "arg_max(source, ts), arg_max(change_pct, ts), "
+                        "arg_max(turnover_rate, ts), arg_max(volume_ratio, ts) "
+                        "FROM fund_flow_intraday WHERE code=? AND ts::date=?", [bare, day],
+                    ).fetchone()
+                    seq = con.execute(
+                        "SELECT ts, main_net FROM fund_flow_intraday "
+                        "WHERE code=? AND ts::date=? ORDER BY ts", [bare, day],
+                    ).fetchall()
+            if row and row[0] is not None:
                 ts_, main, sl, lg, md, sm, src, chg, to, vr = row
-                print(f"  最新 {ts_}  ({src})  涨跌 {_fmt_pct(chg)}  换手 {_fmt_pct(to)}  量比 {_fmt_num(vr)}")
+                day_s = "今日" if str(day) == date.today().isoformat() else f"最近交易日 {day}（今日无落库）"
+                print(f"  {day_s}  最新 {ts_}  ({src})  涨跌 {_fmt_pct(chg)}  换手 {_fmt_pct(to)}  量比 {_fmt_num(vr)}")
                 print(f"  主力 {_fmt_num((main or 0)/1e4, 0)}万  超大单 {_fmt_num((sl or 0)/1e4, 0)}  大单 {_fmt_num((lg or 0)/1e4, 0)}  中单 {_fmt_num((md or 0)/1e4, 0)}  小单 {_fmt_num((sm or 0)/1e4, 0)}")
                 if seq:
                     first = _f(seq[0][1]); last = _f(seq[-1][1])
                     if first is not None and last is not None:
-                        print(f"  当日时序 {len(seq)} 条：主力净流入 {first/1e4:.0f}万 → {last/1e4:.0f}万")
+                        print(f"  当日时序 {len(seq)} 条（1 分钟粒度）：主力净流入 {first/1e4:.0f}万 → {last/1e4:.0f}万")
             else:
-                print("  （本地无该标的当日资金流；盯盘线程 300s 落一条）")
+                print("  （本地无该标的资金流；盯盘每轮落 1 分钟序列，"
+                      "收盘后可 py tools/backfill_intraday_flow.py 回补）")
         except Exception as e:
             print(f"  （资金流查询失败: {e}）")
 
