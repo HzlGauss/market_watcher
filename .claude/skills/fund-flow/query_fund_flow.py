@@ -380,18 +380,64 @@ def _fetch_price_min1(code: str) -> tuple[dict, float | None]:
         return {}, None
 
 
-def _intraday_rows(code: str) -> list[dict]:
+def _minute_key(ts):
+    """把时间戳归一到整分钟，用于东财序列与本地落库快照按分钟对齐。"""
+    return ts.replace(second=0, microsecond=0) if hasattr(ts, "replace") else ts
+
+
+def _enrich_local_rows(rows: list[dict], prices: dict, pre_close) -> list[dict]:
+    """给本地落库快照补价格/涨跌幅，并按「净流入/累计成交额」重算主力净占比。"""
+    for r in rows:
+        key = _minute_key(r["ts"]) if r.get("ts") is not None else None
+        px = prices.get(key) or {}
+        if r.get("price") is None and px.get("price") is not None:
+            r["price"] = px["price"]
+        if r.get("amount") is None and px.get("amount") is not None:
+            r["amount"] = px["amount"]
+        if r.get("change_pct") is None and r.get("price") and pre_close:
+            r["change_pct"] = (r["price"] / pre_close - 1) * 100
+        # 净占比统一用「净流入/累计成交额」重算：落库快照里的东财 f57 对 ETF 会给出离谱值。
+        # 兼容老快照：amount 曾按腾讯「万元」口径落库（现已改为元），直接重算会放大 1e4
+        # 倍（曾显示 -32396%），用「净占比绝对值不可能 >100%」判断并校正单位，仍异常则置空。
+        if r.get("main_net") is not None and r.get("amount"):
+            amount = r["amount"]
+            pct = r["main_net"] / amount * 100
+            if abs(pct) > 100:
+                fixed = r["main_net"] / (amount * 1e4) * 100
+                if abs(fixed) <= 100:
+                    amount, pct = amount * 1e4, fixed
+            r["amount"] = amount
+            r["main_pct"] = pct if abs(pct) <= 100 else None
+    return rows
+
+
+def _intraday_rows(code: str) -> tuple[list[dict], dict]:
     """当日资金流时序：优先东财 1 分钟回补（完整分钟级），失败回退盯盘落库快照。
 
     盯盘落库约 15 分钟才一档（东财封禁时更稀），东财 fflow 的 klt=1 序列一次即可
     拿回开盘至今每一分钟的累计 5 档净流入，故以它为主、duckdb 快照为兜底。
     价格统一用腾讯 1 分钟分时补齐（与资金流源无关）。
+
+    东财序列可能被截断（封禁边缘只回一部分分钟），本地落库也可能有东财尚未回的行，
+    故两条路径都与本地落库按分钟合并：同分钟以东财实时值为准，落库只补它缺的分钟。
+
+    Returns:
+        (rows, meta)：meta = {"live": 本次是否真拉到东财序列, "live_last": 东财序列末点,
+                             "local_last": 本地落库末点, "merged_local": 是否并入落库独有的分钟}
     """
     prices, pre_close = _fetch_price_min1(code)
     try:
         series = fetch_fund_flow_intraday_series(code, _detect_market(code))
     except Exception:
         series = None
+
+    local_rows = _read_intraday_series(code)
+    meta = {
+        "live": bool(series),
+        "live_last": series[-1]["ts"] if series else None,
+        "local_last": local_rows[-1]["ts"] if local_rows else None,
+        "merged_local": False,
+    }
 
     if series:
         rows = []
@@ -434,37 +480,32 @@ def _intraday_rows(code: str) -> list[dict]:
                 "bid_ask_diff": None,
                 "min1": True,
             })
+        # 按分钟合并本地落库：东财实时值覆盖同分钟落库值，落库只补东财没有的分钟。
+        local_rows = _enrich_local_rows(local_rows, prices, pre_close)
+        if local_rows:
+            merged = {}
+            for r in local_rows:  # 升序写入，同一分钟内保留最新快照
+                merged[_minute_key(r["ts"])] = r
+            for r in rows:
+                slot = merged.get(_minute_key(r["ts"]))
+                if slot is not None:  # 东财序列不带量比/换手，用落库快照的字段补上
+                    for f in ("price", "change_pct", "amount", "turnover_rate", "volume_ratio"):
+                        if r.get(f) is None and slot.get(f) is not None:
+                            r[f] = slot[f]
+                merged[_minute_key(r["ts"])] = r
+            if len(merged) > len(rows):
+                meta["merged_local"] = True
+                rows = [merged[k] for k in sorted(merged)]
+
         try:  # 顺手把分钟级序列回补落库（只补缺失分钟），历史/复盘也能复用
             from app.intraday_store import write_series
             write_series(code, "", series)
         except Exception:
             pass
-        return rows
+        return rows, meta
 
     # 东财不可用：回退盯盘落库快照，并用腾讯分钟价补价格/涨跌幅/净占比
-    rows = _read_intraday_series(code)
-    for r in rows:
-        key = r["ts"].replace(second=0, microsecond=0) if hasattr(r.get("ts"), "replace") else None
-        px = prices.get(key) or {}
-        if r.get("price") is None and px.get("price") is not None:
-            r["price"] = px["price"]
-        if r.get("amount") is None and px.get("amount") is not None:
-            r["amount"] = px["amount"]
-        if r.get("change_pct") is None and r.get("price") and pre_close:
-            r["change_pct"] = (r["price"] / pre_close - 1) * 100
-        # 净占比统一用「净流入/累计成交额」重算：落库快照里的东财 f57 对 ETF 会给出离谱值。
-        # 兼容老快照：amount 曾按腾讯「万元」口径落库（现已改为元），直接重算会放大 1e4
-        # 倍（曾显示 -32396%），用「净占比绝对值不可能 >100%」判断并校正单位，仍异常则置空。
-        if r.get("main_net") is not None and r.get("amount"):
-            amount = r["amount"]
-            pct = r["main_net"] / amount * 100
-            if abs(pct) > 100:
-                fixed = r["main_net"] / (amount * 1e4) * 100
-                if abs(fixed) <= 100:
-                    amount, pct = amount * 1e4, fixed
-            r["amount"] = amount
-            r["main_pct"] = pct if abs(pct) <= 100 else None
-    return rows
+    return _enrich_local_rows(local_rows, prices, pre_close), meta
 
 
 # --- 终端 braille 折线（把当日时序画成 Unicode 盲文字符曲线，直接在 CMD 内显示） ---
@@ -545,7 +586,7 @@ def _render_braille_curve(rows, field="main_net", height=_CURVE_DOT_HEIGHT, widt
     return lines, hi, lo, t0, t1
 
 
-def _print_intraday_curve(rows) -> None:
+def _print_intraday_curve(rows, live: bool = True) -> None:
     """打印当日主力净流入 braille 折线（rows 已读回；数据不足/无数据静默跳过）。"""
     # 双源口径可能不一致，取快照较多的一方画，避免主力线无端跳变
     by_src = {}
@@ -559,7 +600,8 @@ def _print_intraday_curve(rows) -> None:
         return
     lines, hi, lo, t0, t1 = res
     if any(r.get("min1") for r in src_rows):
-        src_name = "东财1分钟"
+        # 本次没拉到东财时，整分钟行只可能是历史回补的落库数据，必须与「实时」区分开
+        src_name = "东财1分钟" if live else "东财1分钟·落库"
     else:
         src_name = "东财" if src_rows[0].get("source") == "eastmoney" else "妙想"
     top = f"{hi / 1e8:+.2f}亿"
@@ -607,22 +649,45 @@ def _print_price_curve(rows) -> None:
     print()
 
 
+def _is_trading_now() -> bool:
+    """是否处于 A 股连续竞价时段（仅用于判断数据是否「落后于盘中」，不含节假日）。"""
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 60 + now.minute
+    return (9 * 60 + 30) <= hm <= (11 * 60 + 30) or 13 * 60 <= hm <= 15 * 60
+
+
 def _print_intraday_series(code: str) -> None:
-    """打印当日日内时序（1 分钟回补优先，回退盯盘落库；无数据则静默跳过）。"""
-    rows = _intraday_rows(code)
+    """打印当日日内时序（东财 1 分钟优先，回退盯盘落库；无数据则静默跳过）。
+
+    标题按「本次数据实际来源」标注：真拉到东财序列才写「实时」，否则写「本地兜底」
+    并提示数据止于几点，避免封禁窗口里把旧落库数据误读成实时。
+    """
+    rows, meta = _intraday_rows(code)
     if not rows:
         return
-    is_min1 = any(r.get("min1") for r in rows)
     sources = {r["source"] for r in rows}
+    last_ts = rows[-1]["ts"]
+    last_hhmm = last_ts.strftime("%H:%M") if hasattr(last_ts, "strftime") else str(last_ts)[11:16]
     print("=" * 72)
-    if is_min1:
-        print(f"【当日日内时序 · 东财1分钟回补】{code}  共 {len(rows)} 个分钟点")
+    if meta["live"]:
+        print(f"【当日日内时序 · 东财1分钟实时】{code}  共 {len(rows)} 个分钟点 · 数据至 {last_hhmm}")
+        if meta.get("merged_local"):
+            print("  （东财序列较短，已用本地落库补齐全天；来源列非「东财·1分」的行来自落库快照）")
     else:
-        print(f"【当日日内时序 · 盯盘落库】{code}  共 {len(rows)} 个快照")
+        print(f"【当日日内时序 · 本地落库兜底】{code}  共 {len(rows)} 个快照 · 数据止于 {last_hhmm}")
+        print("  ⚠️ 本次未取到东财实时序列（push2/fflow 封禁或无数据），图表为落库旧数据、非最新；"
+              "实时主力请以下方当日资金流表为准")
     print("=" * 72)
     if len(sources) > 1:
         print("  ⚠️ 本日快照混用「东财/妙想」两个渠道，主力口径可能不一致，趋势仅参考")
-    _print_intraday_curve(rows)
+    if meta["live"] and _is_trading_now() and isinstance(last_ts, datetime):
+        lag_min = int((datetime.now() - last_ts).total_seconds() // 60)
+        if lag_min > 10:
+            print(f"  ⚠️ 东财返回的序列止于 {last_hhmm}（落后 {lag_min} 分钟），"
+                  "疑似封禁边缘只回了部分分钟，请对照下方实时资金流表")
+    _print_intraday_curve(rows, live=meta["live"])
     _print_price_curve(rows)
     # 1 分钟序列约 240 行，表格按 5 分钟抽样展示（曲线仍是全量分钟线）
     table_rows = rows
