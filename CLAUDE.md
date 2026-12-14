@@ -28,6 +28,9 @@ pytest tests/test_config.py -v            # single test file
 # Query a symbol's daily fund flow (via Miaoxiang / 妙想)
 py .claude/skills/fund-flow/query_fund_flow.py <代码> [名称]
 
+# Backfill today's 1-min fund-flow series into local DuckDB (当日资金流分钟序列回补落库；默认扫 holdings.csv)
+py tools/backfill_intraday_flow.py [代码...] [--sleep 2]
+
 # Analyze a single stock (fundamental + K-line + fund flow + news data package)
 py .claude/skills/stock-analysis/analyze_stock.py <代码> [名称] [天数]
 
@@ -200,7 +203,7 @@ py tools/local_query.py <代码> [名称] [日K天数]
 | 估值历史分位（PB/PE 3年/5年/上市以来） | `data/market.duckdb`（valuation_daily，历史回填到 2018 起） | `app/fundamental_local.valuation_percentile_multi(code)` |
 | 历史日K（前复权，A股） | `data/market.duckdb`（raw_kline_daily + 复权因子） | `app/kline_local.fetch_daily_local_first(code, market)` |
 | 历史日K（前复权，持仓ETF） | `data/etf_kline.duckdb`（marketdb dump 无 ETF，另建） | `app/etf_kline_local.read_daily(code, market)`（`fetch_daily_local_first` 对 ETF 号段自动走此库） |
-| 当日资金流（五档净流入时序） | `data/fund_flow_intraday.duckdb` | `app/intraday_store.latest_snapshot(code)` |
+| 当日资金流（五档净流入时序） | `data/fund_flow_intraday.duckdb`（东财可用时 1 分钟全量回补，封禁时单点快照） | `app/intraday_store.latest_snapshot(code)`；完整分钟序列 `app.data_fetcher.fetch_fund_flow_intraday_series(code, market)`（东财 `fflow/kline/get?klt=1&lmt=0`），落库用 `app/intraday_store.write_series` |
 | 5分钟K（保留15自然日） | `data/min5.duckdb` | `app/min5_local.read_history(code, market)` |
 | ETF份额（官方盘后申赎口径：沪市逐日精确 + 深市快照T+1推断） | `data/etf_share.duckdb` | `app/etf_share_local.net_subscribe(code, days)`（净申赎=当日-上日份额） |
 | ETF五档资金流 + 估值分位（盘后落库缓存） | `data/etf_metrics.duckdb` | `app/etf_metrics_cache`（盘后读缓存、盘中实时；主菜单E/etf-holdings skill 共用） |

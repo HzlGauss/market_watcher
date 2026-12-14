@@ -457,29 +457,41 @@ def fetch_main_net_inflow(code: str, market: str = "SH") -> Optional[float]:
     return sina_flow.main_net if sina_flow else None
 
 
-def _fetch_fund_flow_minute(code: str, market: str = "SH") -> Optional[FundFlowDetail]:
-    """获取个股当日实时资金流向明细（分钟级 klt=1）
+_STOCK_FLOW_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 
-    复用 STOCK_FLOW_API（fflow/kline/get，klt=1 分钟级），取最新一根分钟 K 线，
-    其 f52-f56 为当日累计的主力/小单/中单/大单/超大单净流入。
-    交易时段返回当日实时累计值，收盘后返回当日完整数据（含全部 4 档分类）。
 
-    相比日线 daykline（klt=101 只含已收盘交易日，交易时段会返回上一交易日数据），
-    分钟级接口是「当日实时资金流」的正确数据源。
+def fetch_fund_flow_intraday_series(code: str, market: str = "SH",
+                                    retries: int = 1,
+                                    timeout: float = 8.0) -> Optional[list[dict]]:
+    """拉取当日 1 分钟粒度资金流累计序列（东财 fflow kline：klt=1 + lmt=0）
 
-    实时子域 push2 常被反爬断连（RemoteDisconnected），故优先 push2delay、失败回退 push2；
-    并校验返回的分钟 K 线日期为当日，避免非交易日误返回上一交易日数据。
+    一次请求即可拿到开盘至今**每一分钟**的 5 档累计净流入，用于回补盘中时序——
+    盯盘落库约 15 分钟才有一档（东财封禁时还更稀），此处直接补齐到分钟级。
+
+    东财该接口的 f52-f61 语义：f52 主力、f53 小单、f54 中单、f55 大单、f56 超大单，
+    f57-f61 为对应净占比(%)。交易时段返回当日实时累计值，收盘后返回当日完整序列。
+
+    每项:
+        {"ts": datetime, "main": 元, "small": 元, "medium": 元, "large": 元,
+         "super_large": 元, "main_pct": %, "small_pct": %, "medium_pct": %,
+         "large_pct": %, "super_large_pct": %}
+
+    仅保留当日分钟线（节假日/停牌回放的非当日数据一律丢弃）；push2delay/push2
+    有 IP 级间歇封禁（RemoteDisconnected），两个 host 都失败时返回 None（静默）。
 
     Args:
-        code: 股票代码
+        code: 股票/场内 ETF 代码
         market: 市场标识 (SH/SZ)
+        retries: 每个 host 的重试次数（盯盘主循环用 0 快速失败，skill 可给 1~2）
+        timeout: 单次请求超时（秒）
 
     Returns:
-        FundFlowDetail 或 None（静默失败）
+        按时间升序的分钟序列；无数据/失败返回 None
     """
+    if _is_hk(code, market):
+        return None
     secid = _get_secid(code, market)
     import requests
-    fields2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Referer": "https://data.eastmoney.com/",
@@ -488,62 +500,85 @@ def _fetch_fund_flow_minute(code: str, market: str = "SH") -> Optional[FundFlowD
 
     for host in STOCK_FLOW_HOSTS:
         url = (f"{host}?secid={secid}"
-               f"&fields1=f1,f2,f3&fields2={fields2}"
-               f"&lmt=1&klt=1")
+               f"&fields1=f1,f2,f3&fields2={_STOCK_FLOW_FIELDS2}"
+               f"&lmt=0&klt=1")
         try:
-            # 东财资金流接口易触发限频(RemoteDisconnected)，退避重试 3 次
             resp = None
-            for attempt in range(3):
+            for attempt in range(retries + 1):
                 try:
-                    resp = requests.get(url, timeout=5, headers=headers)
+                    resp = requests.get(url, timeout=timeout, headers=headers)
                     break
                 except requests.exceptions.RequestException:
-                    if attempt == 2:
+                    if attempt >= retries:
                         raise
-                    time.sleep(2.0 * (2 ** attempt))  # 指数退避 2s/4s/8s，降低封禁触发
+                    time.sleep(1.0 * (attempt + 1))  # 轻退避 1s/2s，避免加剧封禁
             if resp is None or resp.status_code != 200:
                 continue
             data = resp.json().get("data")
-            if not data:
+            klines = (data or {}).get("klines")
+            if not klines:
                 continue
 
-            klines = data.get("klines")
-            if not klines or len(klines) == 0:
-                continue
-
-            # 最新一分钟 K 线：时间,f52(主力),f53(小单),f54(中单),f55(大单),f56(超大单),
-            # f57(主力占比),f58(小单占比),f59(中单占比),f60(大单占比),f61(超大单占比)
-            parts = klines[-1].split(",")
-            if len(parts) < 6:
-                continue
-            # 日期校验：非交易日时分钟接口可能返回上一交易日数据，仅接受当日
-            if not parts[0].startswith(today):
-                return None
-            main_net = _parse_float(parts[1]) if len(parts) > 1 else None
-            super_large_net = _parse_float(parts[5]) if len(parts) > 5 else None
-            if main_net is None and super_large_net is None:
-                return None
-
-            def _pct(i: int) -> Optional[float]:
-                """取第 i 列的净占比（%），越界或非法返回 None"""
-                return _parse_float(parts[i]) if len(parts) > i else None
-
-            return FundFlowDetail(
-                main_net=main_net,                                             # f52 主力净流入
-                small_net=_parse_float(parts[2]) if len(parts) > 2 else None,  # f53 小单（散户）
-                medium_net=_parse_float(parts[3]) if len(parts) > 3 else None, # f54 中单
-                large_net=_parse_float(parts[4]) if len(parts) > 4 else None,  # f55 大单
-                super_large_net=super_large_net,                               # f56 超大单
-                main_pct=_pct(6),                                              # f57 主力净占比
-                small_pct=_pct(7),                                             # f58 小单净占比
-                medium_pct=_pct(8),                                            # f59 中单净占比
-                large_pct=_pct(9),                                             # f60 大单净占比
-                super_large_pct=_pct(10),                                      # f61 超大单净占比
-            )
+            out: list[dict] = []
+            for line in klines:
+                parts = str(line).split(",")
+                if len(parts) < 6 or not parts[0].startswith(today):
+                    continue
+                try:
+                    ts = datetime.strptime(parts[0], "%Y-%m-%d %H:%M")
+                except ValueError:
+                    continue
+                out.append({
+                    "ts": ts,
+                    "main": _parse_float(parts[1]),
+                    "small": _parse_float(parts[2]),
+                    "medium": _parse_float(parts[3]),
+                    "large": _parse_float(parts[4]),
+                    "super_large": _parse_float(parts[5]),
+                    "main_pct": _parse_float(parts[6]) if len(parts) > 6 else None,
+                    "small_pct": _parse_float(parts[7]) if len(parts) > 7 else None,
+                    "medium_pct": _parse_float(parts[8]) if len(parts) > 8 else None,
+                    "large_pct": _parse_float(parts[9]) if len(parts) > 9 else None,
+                    "super_large_pct": _parse_float(parts[10]) if len(parts) > 10 else None,
+                })
+            if out:
+                return out
         except Exception:
             continue  # 该 host 失败，尝试下一个
 
-    return None  # 静默失败，调用方按空处理
+    return None
+
+
+def fund_flow_detail_from_series(series: Optional[list[dict]]) -> Optional[FundFlowDetail]:
+    """把 1 分钟资金流序列的最后一条转成 FundFlowDetail（当日累计值）。"""
+    if not series:
+        return None
+    last = series[-1]
+    flow = FundFlowDetail(
+        main_net=last.get("main"),
+        small_net=last.get("small"),
+        medium_net=last.get("medium"),
+        large_net=last.get("large"),
+        super_large_net=last.get("super_large"),
+        main_pct=last.get("main_pct"),
+        small_pct=last.get("small_pct"),
+        medium_pct=last.get("medium_pct"),
+        large_pct=last.get("large_pct"),
+        super_large_pct=last.get("super_large_pct"),
+    )
+    if flow.main_net is None and flow.super_large_net is None:
+        return None
+    return flow
+
+
+def _fetch_fund_flow_minute(code: str, market: str = "SH") -> Optional[FundFlowDetail]:
+    """获取个股当日实时资金流向明细（klt=1 分钟级序列的最后一根）
+
+    交易时段返回当日实时累计值，收盘后返回当日收盘值（含全部 5 档分类）。
+    相比日线 daykline（klt=101 只含已收盘交易日，交易时段会返回上一交易日数据），
+    分钟级接口是「当日实时资金流」的正确数据源。
+    """
+    return fund_flow_detail_from_series(fetch_fund_flow_intraday_series(code, market))
 
 
 def _is_hk(code: str, market: str = "") -> bool:
@@ -1411,6 +1446,7 @@ class BackgroundDataCache:
         # 缓存数据: {code: {volume_ratio: x, turnover_rate: y, main_net_inflow: z, fund_flow: FundFlowDetail}}
         self._cache: Dict[str, Dict[str, Optional[float | FundFlowDetail]]] = {}
         self._last_update: float = 0.0
+        self._flow_cursor: int = 0  # 资金流刷新轮转起点（避免封禁提前结束时尾部标的永远扫不到）
 
         # 控制线程
         self._stop_event = threading.Event()
@@ -1535,19 +1571,39 @@ class BackgroundDataCache:
 
         东财 fflow 为 IP 级封禁（RemoteDisconnected 间歇窗口），连续多只失败即判进入
         封禁窗口，提前结束本轮，避免空转剩余标的进一步加剧封禁。
+
+        每轮从不同标的开始（轮转起点），否则固定从第一只扫，一旦提前结束，
+        列表尾部的标的本轮永远轮不到，落库时序长期缺档。
+
+        成功拿到东财 1 分钟序列时，整段序列写入 duckdb（按分钟去重），
+        使落库完整度不再依赖 900s 的采样间隔——一次成功即补齐全天。
         """
         if not self._items:
             return
 
+        n = len(self._items)
+        start = (getattr(self, "_flow_cursor", 0)) % n
+        ordered = self._items[start:] + self._items[:start]
+        self._flow_cursor = (start + 1) % n
+
         consecutive_fail = 0
-        for item in self._items:
+        for item in ordered:
             if self._stop_event.is_set():
                 return
             code = item.code
-            # 获取完整资金流向明细（东财 fflow 反爬易断连，失败回退妙想独立数据源）
-            detail = fetch_fund_flow_detail(code, item.market)
-            if detail is None:
-                detail = fetch_fund_flow_miaoxiang(code, item.market, item.name)
+            # 先尝试一次拿当日全量 1 分钟序列（失败快、retries=0）
+            series = None
+            try:
+                series = fetch_fund_flow_intraday_series(code, item.market, retries=0)
+            except Exception:
+                series = None
+            if series:
+                detail = fund_flow_detail_from_series(series)
+            else:
+                # 东财分钟序列不可用：单点明细（日线兜底）→ 妙想独立数据源
+                detail = fetch_fund_flow_detail(code, item.market)
+                if detail is None:
+                    detail = fetch_fund_flow_miaoxiang(code, item.market, item.name)
             with self._lock:
                 if code not in self._cache:
                     self._cache[code] = {"volume_ratio": None, "turnover_rate": None, "main_net_inflow": None, "bid_volume": None, "ask_volume": None, "bid_ask_ratio": None, "bid_ask_diff": None, "price": None, "pre_close": None, "change_pct": None, "amount": None, "fund_flow": None}
@@ -1563,8 +1619,11 @@ class BackgroundDataCache:
             if detail is not None:
                 consecutive_fail = 0
                 try:
-                    from app.intraday_store import write_snapshot
-                    write_snapshot(code, item.name, detail, cached)
+                    from app.intraday_store import write_series, write_snapshot
+                    if series:
+                        write_series(code, item.name, series)  # 1 分钟全量，按分钟去重
+                    else:
+                        write_snapshot(code, item.name, detail, cached)
                 except Exception:
                     pass  # 落库失败不影响盯盘主流程
             else:
@@ -2460,6 +2519,10 @@ def fetch_margin_data(force_refresh: bool = False) -> Optional["MarginData"]:
         if sh_df.empty and sz_df.empty:
             return _margin_cache["_data"]
 
+        # 上交所接口按日期倒序返回（最新在前），统一升序，避免 iloc[-1] 取到窗口内最早一天
+        if not sh_df.empty and "信用交易日期" in sh_df.columns:
+            sh_df = sh_df.sort_values("信用交易日期").reset_index(drop=True)
+
         # 上交所：数值单位是「元」，需除以 1e8 转亿
         sh_latest = sh_df.iloc[-1] if not sh_df.empty else None
         sh_prev = sh_df.iloc[-2] if len(sh_df) >= 2 else None
@@ -2484,7 +2547,7 @@ def fetch_margin_data(force_refresh: bool = False) -> Optional["MarginData"]:
             fin_bal_yi += float(sz_latest.get("融资余额", 0) or 0)
             sec_bal_yi += float(sz_latest.get("融券余额", 0) or 0)
 
-        # 融资净买入 = 上交所今日融资余额 - 昨日融资余额（深交所无历史，只取单日）
+        # 融资净买入 = 两市今日融资余额 - 昨日融资余额
         sh_fin_today = 0.0
         sh_fin_prev = 0.0
         if sh_latest is not None:
@@ -2492,6 +2555,18 @@ def fetch_margin_data(force_refresh: bool = False) -> Optional["MarginData"]:
         if sh_prev is not None:
             sh_fin_prev = float(sh_prev.get("融资余额", 0) or 0) / 1e8
         net_buy = sh_fin_today - sh_fin_prev if sh_fin_prev > 0 else 0.0
+        # 深交所按单日拉取，补拉上交所前一日以合成两市合计净买入
+        if sh_prev is not None and sz_latest is not None:
+            try:
+                _prev_date = str(sh_prev.get("信用交易日期", "")).strip()
+                sz_prev_df = ak.stock_margin_szse(date=_prev_date)
+                if sz_prev_df is not None and not sz_prev_df.empty:
+                    net_buy += (
+                        float(sz_latest.get("融资余额", 0) or 0)
+                        - float(sz_prev_df.iloc[0].get("融资余额", 0) or 0)
+                    )
+            except Exception:
+                pass
         total = fin_bal_yi + sec_bal_yi
 
         data = MarginData(

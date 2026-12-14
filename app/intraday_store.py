@@ -1,9 +1,11 @@
 """
 日内资金流时序落库（duckdb）
 
-盯盘时 BackgroundDataCache 每 300s 拉取一次资金流（东财主源 + 妙想兜底），
-此处把每次拉到的 5 档资金流 + 来源（source）落库，保留当日日内时序，
-供 fund-flow 等 skill 复用当日盘中历史；并每天清理一次过期数据。
+盯盘时 BackgroundDataCache 每 ~900s 拉取一次资金流（东财主源 + 妙想兜底）：
+- 东财可用时拉**当日 1 分钟全量序列**，用 write_series 按分钟去重写入（一次成功即补齐全天）；
+- 东财被封禁时只拿到单点（妙想），用 write_snapshot 追加一条。
+两种写法共用同一张表，保留当日日内时序，供 fund-flow / 复盘等 skill 复用；
+并每天清理一次过期数据。
 
 依赖 duckdb（仅 miniconda python3.13 有），系统 python3 无 duckdb 时静默降级为 no-op。
 """
@@ -224,6 +226,72 @@ def write_snapshot(code: str, name: str, detail, quote: Optional[dict] = None) -
     except Exception as e:
         log.debug(f"资金流落库失败: {e}")
     _maybe_prune()
+
+
+_INSERT_SQL = """
+INSERT INTO fund_flow_intraday
+    (code, name, ts, main_net, super_large_net,
+     large_net, medium_net, small_net, source,
+     price, pre_close, change_pct, amount, turnover_rate, volume_ratio,
+     main_pct, super_large_pct, large_pct, medium_pct, small_pct,
+     bid_volume, ask_volume, bid_ask_ratio, bid_ask_diff)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
+
+
+def write_series(code: str, name: str, rows: list[dict],
+                 source: str = "eastmoney") -> int:
+    """批量写入当日 1 分钟资金流序列（按「分钟」去重），返回新增条数。
+
+    rows: fetch_fund_flow_intraday_series 的返回值（ts/main/small/medium/large/
+          super_large + 各档 pct）。重复调用只补缺失分钟，不会重复堆行。
+    source 与 write_snapshot 保持同一取值，方便 skill 按源分组/去重。
+    """
+    if not rows:
+        return 0
+    try:
+        with _lock:
+            con = _connect()
+            try:
+                _ensure_schema(con)
+                day_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+                existing = {
+                    r[0].replace(second=0, microsecond=0)
+                    for r in con.execute(
+                        "SELECT ts FROM fund_flow_intraday WHERE code = ? AND source = ? AND ts >= ?",
+                        [code, source, day_start],
+                    ).fetchall()
+                }
+                new_rows = []
+                for r in rows:
+                    ts = r.get("ts")
+                    if not isinstance(ts, datetime):
+                        continue
+                    key = ts.replace(second=0, microsecond=0)
+                    if key in existing:
+                        continue
+                    existing.add(key)
+                    new_rows.append([
+                        code, name, ts,
+                        r.get("main"), r.get("super_large"),
+                        r.get("large"), r.get("medium"), r.get("small"),
+                        source,
+                        None, None, None, None, None, None,
+                        r.get("main_pct"), r.get("super_large_pct"),
+                        r.get("large_pct"), r.get("medium_pct"), r.get("small_pct"),
+                        None, None, None, None,
+                    ])
+                if not new_rows:
+                    return 0
+                con.executemany(_INSERT_SQL, new_rows)
+                return len(new_rows)
+            finally:
+                con.close()
+    except ImportError:
+        return 0  # 无 duckdb（系统 python3），静默降级
+    except Exception as e:
+        log.debug(f"资金流序列落库失败: {e}")
+        return 0
 
 
 def prune_old(days: int = _PRUNE_DAYS) -> int:
