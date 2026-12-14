@@ -311,7 +311,9 @@ def _print_block(it, board, is_etf, q, klines, ts, box, stage, flow, pos_sig, t0
     print()
 
 
-def main():
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    do_backfill = "--backfill" in argv
     load_env(_ROOT)
     config = Config(_ROOT / "watchlist_config.json")
     api_keys = config.mx_apikeys
@@ -326,6 +328,10 @@ def main():
     mx = MXClient(api_keys) if api_keys else None
     print(f"中午复盘：holdings.csv show_flow=1 共 {len(items)} 个标的")
     print(f"数据日期：{date.today().strftime('%Y-%m-%d')}（上午半日口径；日K基于本地 duckdb，可能不含当日 bar）")
+
+    # --backfill：先把上午资金流补成 1 分钟全量序列（盯盘缺档/东财限频时尤其实用）
+    if do_backfill:
+        CR.backfill_intraday(items)
 
     _print_market_env()
 

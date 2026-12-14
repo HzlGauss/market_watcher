@@ -187,7 +187,10 @@ py .claude/skills/right-side/backtest_right_side.py [回测日期数]
 py .claude/skills/intraday-signal/backtest_intraday.py [回测日期数]
 
 # Closing recap (收盘复盘：holdings.csv show_flow=1 标的 走势+资金流+技术阶段 → 短期操作结论+写 memory)
-py .claude/skills/closing-recap/recap_holdings.py
+py .claude/skills/closing-recap/recap_holdings.py [--backfill]
+
+# Midday recap (中午复盘：上午半日 + 下午操作挂单价，覆盖写 memory)
+py .claude/skills/midday-recap/midday_holdings.py [--backfill]
 
 # Local data unified query (本地数据统一查询：基本面/估值分位/日K/资金流/5分钟K 一条命令)
 py tools/local_query.py <代码> [名称] [日K天数]

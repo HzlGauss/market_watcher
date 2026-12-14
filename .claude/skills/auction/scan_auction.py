@@ -351,11 +351,15 @@ def _fmt_shares(x) -> str:
     return f"{sign}{a:.0f}份"
 
 
-def _local_flow_last(code: str) -> dict | None:
-    """本地当日资金流最后一条快照（data/fund_flow_intraday.duckdb，东财源为主）。
+def _local_flow_last(code: str, day: str | None = None) -> dict | None:
+    """本地「上一交易日」资金流最后一条快照（data/fund_flow_intraday.duckdb，东财源为主）。
 
     返回 {"main": main_net(元), "ts": datetime, "source": str}，未命中返回 None。
     注意是盯盘线程盘中累计到落库时刻，非全天口径（须 ≥14:45 落库才近全天）。
+
+    必须锁定到 day（上一交易日）而不是「全表最后一条」：盯盘改为东财 1 分钟序列落库后，
+    09:31 起当天就会有当日累计行，直接取末行会把这半截当日值当成「昨主力」展示。
+    day 当天无数据时回退到「早于今天的最新一条」，由调用方用 `*` 标注陈旧。
     """
     try:
         import duckdb
@@ -363,11 +367,24 @@ def _local_flow_last(code: str) -> dict | None:
             str(_ROOT / "data" / "fund_flow_intraday.duckdb"), read_only=True
         )
         try:
-            row = con.execute(
-                "SELECT main_net, ts, source FROM fund_flow_intraday "
-                "WHERE code = ? ORDER BY ts DESC LIMIT 1",
-                [str(code).strip()],
-            ).fetchone()
+            sql = ("SELECT main_net, ts, source FROM fund_flow_intraday "
+                   "WHERE code = ? AND CAST(ts AS DATE) = CAST(? AS DATE) "
+                   "ORDER BY ts DESC LIMIT 1")
+            params: list = [str(code).strip(), day]
+            if not day:
+                sql = ("SELECT main_net, ts, source FROM fund_flow_intraday "
+                       "WHERE code = ? AND CAST(ts AS DATE) < CURRENT_DATE "
+                       "ORDER BY ts DESC LIMIT 1")
+                params = [str(code).strip()]
+            row = con.execute(sql, params).fetchone()
+            if not row and day:
+                # 上一交易日无落库（盯盘未跑/停牌）：回退到更早的最新一条，交由 * 标记
+                row = con.execute(
+                    "SELECT main_net, ts, source FROM fund_flow_intraday "
+                    "WHERE code = ? AND CAST(ts AS DATE) < CURRENT_DATE "
+                    "ORDER BY ts DESC LIMIT 1",
+                    [str(code).strip()],
+                ).fetchone()
         finally:
             con.close()
     except Exception:
@@ -406,7 +423,7 @@ def _print_etf_flow(etf_targets: list[tuple[str, str]], prev_day: str, limit: in
             if _delta is not None:
                 delta, td = _delta, _td
         # 主力净流入（元）
-        fl = _local_flow_last(code)
+        fl = _local_flow_last(code, prev_day)
         rows.append({
             "code": code,
             "name": name,

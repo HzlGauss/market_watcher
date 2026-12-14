@@ -8,9 +8,12 @@
 
 ```bash
 py .claude/skills/closing-recap/recap_holdings.py
+py .claude/skills/closing-recap/recap_holdings.py --backfill   # 先把当日资金流补成 1 分钟全量
 ```
 
 **收盘后（15:05 之后）跑**，且**必须在 `close-drift` 之后**（今日收盘价/涨跌幅优先读 `state/close_drift_latest.json`，没跑 drift 会退回盘中快照或妙想旧值）。
+
+`--backfill`：跑前先调 `tools/backfill_intraday_flow.py` 的回补逻辑，逐只向东财要「开盘至今每分钟」的资金流并落库（按分钟去重）。盘中没盯盘/东财限频导致落库只剩一两个点时，今日主力与首→末转向会明显更完整；东财被封时自动逐只失败并提前收工，不阻断复盘（约每只 1~1.5s）。
 
 脚本读 `holdings.csv` 里 `show_flow=1` 的标的，逐个打印紧凑复盘块 + 汇总表。收盘后（≥15:00）脚本会**自动补拉每只标的当日最后一根 5 分钟 K**（`app.technical.refresh_min5`，绕开「最后一根是今天就用缓存」），保证「分时量价」含 15:00 收盘竞价那根；北交所/港股无分钟源自动跳过。
 
@@ -19,9 +22,9 @@ py .claude/skills/closing-recap/recap_holdings.py
 | 字段 | 首选 | 兜底 | 说明 |
 |---|---|---|---|
 | 今日收盘价/涨跌幅 | `state/close_drift_latest.json`（`c1500` + `day_pct`，收盘竞价定盘价，**校验 trade_date=今天**） | 本地资金流快照 → **腾讯行情** → 妙想 | close_drift 命中即真收盘；回退到资金流/腾讯盘中快照时标注「·盘中」。北交所（92xxxx）在 close_drift 与资金流库里都没有价格，妙想会返回上一交易日旧值，故走腾讯行情兜底（`qt.gtimg.cn`，校验日期=今天） |
-| 今日主力净流入 | `data/fund_flow_intraday.duckdb` 最后一条（东财源，**只取今天**） | 妙想 | 个股：**须落库到尾盘（≥14:45）才用本地**；否则东财反爬致部分标的中午停更、盘中累计失真，回退妙想全天口径。ETF：妙想「今日主力」实测常返回旧值（同一标的午间/收盘数值一字不差），故本地快照 **≥14:00 即优先采用** |
+| 今日主力净流入 | `data/fund_flow_intraday.duckdb` 最后一条（东财源，**只取今天**；盯盘现为**东财 1 分钟序列**，取最后一分钟累计） | 妙想 | 个股：**须落库到尾盘（≥14:45）才用本地**；否则东财反爬致部分标的中午停更、盘中累计失真，回退妙想全天口径。ETF：妙想「今日主力」实测常返回旧值（同一标的午间/收盘数值一字不差），故本地快照 **≥14:00 即优先采用** |
 | 近5日累计 / 连续流入天数 | 妙想 | — | 本地无历史资金流（`push2his` 被 IP 封锁） |
-| 资金持续性 / 日内转向 | 本地 `data/fund_flow_intraday.duckdb` 逐日「首→末快照」序列 | — | 近 N 日正日占比 + 连续同向天数 + 当日首→末转向；个股与 ETF 通用。`_local_flow_daily` / `_flow_persistence`（recap_holdings.py）。ETF 妙想「今日主力」常返旧值，须用本地序列交叉校验 |
+| 资金持续性 / 日内转向 | 本地 `data/fund_flow_intraday.duckdb` 逐日「首→末」序列（东财 1 分钟粒度，盘中盯盘落库；收盘后可 `py tools/backfill_intraday_flow.py` 回补全天） | — | 近 N 日正日占比 + 连续同向天数 + 当日首→末转向；个股与 ETF 通用。`_local_flow_daily` / `_flow_persistence`（recap_holdings.py）。ETF 妙想「今日主力」常返旧值，须用本地序列交叉校验 |
 | ETF 净申赎 | 本地 `data/etf_share.duckdb`（份额变化，份） | 妙想周级「基金份额变化」（亿份，区间聚合） | 沪市（51/52/56/58）官方精确日期；深市（15/16/18）`fund.szse.cn` 快照、T+1 推断日期（标注「深快照」）；深市快照不足两日时回退妙想周级（标注「妙想周」）。**勿用妙想「净申购额估算值」（失真）**。先跑 `py tools/sync_etf_share.py daily` 落库 |
 | 技术面（均线/RSI/MACD/KDJ/箱体/阶段） | 本地 `data/market.duckdb` 日K | 新浪 | `fetch_daily_local_first` |
 | 今日盘中提醒 | `state/intraday_alerts.jsonl`（本地信号日志） | — | 资金流转向 / 峰谷折返 / 量价背离 / 加减仓，按重点持仓过滤、截至 15:00；解决控制台刷屏冲掉的问题 |

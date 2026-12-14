@@ -15,7 +15,8 @@
 
 数据源（按优先级）:
     - 实时快照: 新浪财经（价格/高低开收/均价VWAP/成交额）+ 腾讯（量比/换手率/内外盘/委比）
-    - 当日资金流: 东方财富分钟级 fflow（主力/超大/大/中/小 5 档）
+    - 当日资金流: 东方财富 1 分钟序列 fflow（klt=1&lmt=0，一次拿回开盘至今每分钟 5 档累计；
+      同时给出日内首→末/翻向时点/峰谷/近30分钟方向），序列失败再退回单点/日线/妙想
     - 日 K 线: 本地 duckdb（marketdb，前复权，混合补当日）优先，新浪/AKShare 兜底
     - 5 分钟 K 线: 新浪（AKShare 兜底）
     - 近 5 日资金流趋势: 妙想 Miaoxiang（可选，需 MX_APIKEY；无 key 时跳过）
@@ -46,6 +47,8 @@ from app.helpers import _detect_market
 from app.data_fetcher import (
     fetch_quotes,
     fetch_fund_flow_detail,
+    fetch_fund_flow_intraday_series,
+    fund_flow_detail_from_series,
     fetch_major_indices,
     fetch_market_news_cached,
     fetch_stock_industry_map,
@@ -230,7 +233,8 @@ def _print_realtime(q: Quote):
         print(f"  日内位置 {_f(pos, 0)}%（现价在今日高低区间的位置，0=最低 100=最高）")
 
 
-def _print_fund_flow(code: str, market: str, ff: FundFlowDetail | None):
+def _print_fund_flow(code: str, market: str, ff: FundFlowDetail | None,
+                     series: list[dict] | None = None):
     print()
     print("=" * 72)
     print("【2. 当日资金流（亿元，+净流入 / -净流出）】")
@@ -248,6 +252,56 @@ def _print_fund_flow(code: str, market: str, ff: FundFlowDetail | None):
             pcts.append(f"{label}{p:+.1f}%")
     if pcts:
         print(f"  净占比: {'  '.join(pcts)}")
+    _print_flow_turning(series)
+
+
+def _print_flow_turning(series: list[dict] | None) -> None:
+    """日内资金流转折（东财 1 分钟序列）：首→末、翻向时点、峰谷、近30分钟方向。
+
+    单点快照只能看到「现在是多少」，看不到「今天钱是怎么走进来的」——翻向时点
+    （由流入转流出/反之）与从峰值回落的幅度，才是判断「加仓/减仓」的确认项。
+    """
+    pts = [(r.get("ts"), r.get("main")) for r in (series or [])
+           if r.get("ts") is not None and r.get("main") is not None]
+    if len(pts) < 3:
+        return
+    t0, v0 = pts[0]
+    t1, v1 = pts[-1]
+
+    def _wan(v: float) -> str:
+        return f"{v / 1e4:+.0f}万"
+
+    print(f"  日内时序: {len(pts)} 分钟  {t0:%H:%M} {_wan(v0)} → {t1:%H:%M} {_wan(v1)}"
+          f"（今日净变化 {_wan(v1 - v0)}）")
+
+    # 翻向：第一次符号翻转（由流入转流出 / 由流出转流入）
+    turn = None
+    for (pt, pv), (ct, cv) in zip(pts, pts[1:]):
+        if (pv > 0 > cv) or (pv < 0 < cv):
+            turn = (ct, pv, cv)
+            break
+    if turn:
+        ct, pv, cv = turn
+        arrow = "流入→流出（转空）" if pv > 0 else "流出→流入（转多）"
+        print(f"  日内转向: {ct:%H:%M} {arrow}  {_wan(pv)} → {_wan(cv)}")
+
+    # 峰谷：主力累计的最高/最低点，以及现值相对峰值的回落/相对谷值的反弹
+    peak_t, peak_v = max(pts, key=lambda x: x[1])
+    trough_t, trough_v = min(pts, key=lambda x: x[1])
+    print(f"  日内峰谷: 峰 {_wan(peak_v)}@{peak_t:%H:%M} / 谷 {_wan(trough_v)}@{trough_t:%H:%M}"
+          f"  |  现值较峰 {_wan(v1 - peak_v)}")
+
+    # 近 30 分钟方向
+    base = None
+    for pt, pv in reversed(pts):
+        if (t1 - pt).total_seconds() >= 1800:
+            base = (pt, pv)
+            break
+    if base is not None:
+        bt, bv = base
+        d30 = v1 - bv
+        tag = "走强" if d30 > 0 else ("走弱" if d30 < 0 else "走平")
+        print(f"  近30分钟: {_wan(d30)}（{bt:%H:%M}→{t1:%H:%M} {tag}）")
 
 
 def _print_daily_trend(code: str, market: str, days: int, q: Quote) -> list[KlineData] | None:
@@ -823,13 +877,20 @@ def main():
 
     _print_realtime(q)
 
-    # ---- 当日资金流（东财分钟级，静默降级）----
-    ff = None
+    # ---- 当日资金流（东财 1 分钟序列一次拿全；失败再退回单点/日线/妙想）----
+    series = ff = None
     try:
-        ff = fetch_fund_flow_detail(code, market)
+        series = fetch_fund_flow_intraday_series(code, market)
     except Exception:
-        ff = None
-    _print_fund_flow(code, market, ff)
+        series = None
+    if series:
+        ff = fund_flow_detail_from_series(series)
+    if ff is None:
+        try:
+            ff = fetch_fund_flow_detail(code, market)
+        except Exception:
+            ff = None
+    _print_fund_flow(code, market, ff, series)
 
     # ---- 近 N 日 K 线 + 趋势 ----
     klines = _print_daily_trend(code, market, days, q)

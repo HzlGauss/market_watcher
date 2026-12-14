@@ -44,8 +44,14 @@ def _retention_cutoff() -> str:
 
 
 def _recent_cutoff() -> str:
-    """读缓存的新鲜窗口：当天 + 前 1 自然日（与远端 _fetch_min5_remote 的 ~2 日量对齐）。"""
-    return (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+    """读缓存的新鲜窗口：近 5 个自然日。
+
+    原先取「当天 + 前 1 自然日」，周一（前一日是周日）会把上周五的 bar 整段切掉，
+    当日只余 ~23 根 bar，5 分钟 MA60 判不出排列 → evaluate_t0_measure 恒返回
+    「5 分钟均线数据不足」，做T 信号全线失效（2026-12-14 实测）。取 5 个自然日
+    可覆盖周末与短假，MA60 只需 ~1.25 个交易日，不影响消费方按「最新交易日」切分。
+    """
+    return (datetime.date.today() - datetime.timedelta(days=4)).isoformat()
 
 
 def _f(v) -> Optional[float]:

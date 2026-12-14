@@ -16,6 +16,7 @@
 
 建议：收盘后（15:05+）跑一次，补齐当日全量分钟序列；盘中跑则补到最新一分钟。
 东财被封禁时该脚本会明确提示——此时时序只能靠盯盘快照，稍后重跑即可补齐。
+midday-recap / closing-recap 加 `--backfill` 会自动调用本模块的 `backfill()`（同一套逻辑）。
 """
 from __future__ import annotations
 
@@ -63,6 +64,46 @@ def _fmt_yi(v) -> str:
     return f"{v / 1e8:+.2f}亿" if v is not None else "  --"
 
 
+def backfill(codes: list[tuple[str, str]], sleep_s: float = 2.0,
+             consecutive_limit: int = 3, quiet: bool = False) -> dict:
+    """对给定标的回补当日 1 分钟资金流序列（按分钟去重），返回统计 dict。
+
+    供命令行与 midday/closing recap 的 `--backfill` 共用；quiet=True 时不打印逐只明细。
+    连续 `consecutive_limit` 只失败即判东财封禁窗口提前收工（已写入的保留）。
+    """
+    stats = {"ok": 0, "skipped": 0, "fail": 0, "new_rows": 0, "aborted": False}
+    total = len(codes)
+    consecutive_fail = 0
+    for i, (code, name) in enumerate(codes, 1):
+        series = fetch_fund_flow_intraday_series(code, _detect_market(code), retries=1)
+        if not series:
+            stats["fail"] += 1
+            consecutive_fail += 1
+            if not quiet:
+                print(f"  [{i:>2}/{total}] {code} {name}  ❌ 无数据（东财封禁/非交易时段）")
+            if consecutive_fail >= consecutive_limit:
+                stats["aborted"] = True
+                if not quiet:
+                    print(f"⚠️ 连续 {consecutive_limit} 只失败，疑似东财 fflow 封禁窗口，"
+                          "提前结束；已写入数据保留。稍后重跑可补齐。")
+                break
+            continue
+        consecutive_fail = 0
+        added = write_series(code, name, series)
+        stats["new_rows"] += added
+        if added == 0:
+            stats["skipped"] += 1
+            if not quiet:
+                print(f"  [{i:>2}/{total}] {code} {name}  ✅ 已是最新（{len(series)} 分钟点，主力 {_fmt_yi(series[-1].get('main'))}）")
+        else:
+            stats["ok"] += 1
+            if not quiet:
+                print(f"  [{i:>2}/{total}] {code} {name}  ✅ 新增 {added:>3} 分钟（共 {len(series)} 点，主力 {_fmt_yi(series[-1].get('main'))}）")
+        if i < total and sleep_s:
+            time.sleep(sleep_s)
+    return stats
+
+
 def main(argv: list[str]) -> int:
     sleep_s = 2.0
     codes: list[tuple[str, str]] = []
@@ -86,33 +127,11 @@ def main(argv: list[str]) -> int:
         return 1
 
     print(f"资金流 1 分钟序列回补：{len(codes)} 只标的，间隔 {sleep_s:.0f}s")
-    ok = skipped = fail = consecutive_fail = 0
-    total_new = 0
-    for i, (code, name) in enumerate(codes, 1):
-        series = fetch_fund_flow_intraday_series(code, _detect_market(code), retries=1)
-        if not series:
-            fail += 1
-            consecutive_fail += 1
-            print(f"  [{i:>2}/{len(codes)}] {code} {name}  ❌ 无数据（东财封禁/非交易时段）")
-            if consecutive_fail >= 3:
-                print("⚠️ 连续 3 只失败，疑似东财 fflow 封禁窗口，提前结束；已写入数据保留。稍后重跑可补齐。")
-                break
-            continue
-        consecutive_fail = 0
-        added = write_series(code, name, series)
-        total_new += added
-        if added == 0:
-            skipped += 1
-            print(f"  [{i:>2}/{len(codes)}] {code} {name}  ✅ 已是最新（{len(series)} 分钟点，主力 {_fmt_yi(series[-1].get('main'))}）")
-        else:
-            ok += 1
-            print(f"  [{i:>2}/{len(codes)}] {code} {name}  ✅ 新增 {added:>3} 分钟（共 {len(series)} 点，主力 {_fmt_yi(series[-1].get('main'))}）")
-        if i < len(codes) and sleep_s:
-            time.sleep(sleep_s)
-
+    stats = backfill(codes, sleep_s=sleep_s)
     print("-" * 60)
-    print(f"完成：{ok} 只新增、{skipped} 只已最新、{fail} 只无数据；共写入 {total_new} 条分钟记录")
-    return 0 if (ok or skipped) else 2
+    print(f"完成：{stats['ok']} 只新增、{stats['skipped']} 只已最新、"
+          f"{stats['fail']} 只无数据；共写入 {stats['new_rows']} 条分钟记录")
+    return 0 if (stats["ok"] or stats["skipped"]) else 2
 
 
 if __name__ == "__main__":
