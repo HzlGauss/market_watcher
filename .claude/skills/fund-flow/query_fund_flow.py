@@ -36,6 +36,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_ROOT))
 
 from app.config import Config
+from app import flow_shape as FS
 from app.utils import load_env
 from app.miaoxiang import MXClient
 from app.helpers import _detect_market
@@ -689,6 +690,16 @@ def _print_intraday_series(code: str) -> None:
                   "疑似封禁边缘只回了部分分钟，请对照下方实时资金流表")
     _print_intraday_curve(rows, live=meta["live"])
     _print_price_curve(rows)
+    # 分时资金路径摘要（上午/下午分段、峰值回吐、低点回补、近30分钟、翻向、五档结构）
+    try:
+        shape = FS.compute_shape(rows, session=FS.guess_session(last_ts)
+                                 if isinstance(last_ts, datetime) else "intraday")
+        shape_txt = FS.format_shape(shape)
+    except Exception:
+        shape_txt = ""
+    if shape_txt:
+        print(f"  分时资金路径: {shape_txt}")
+        print()
     # 1 分钟序列约 240 行，表格按 5 分钟抽样展示（曲线仍是全量分钟线）
     table_rows = rows
     if len(rows) > 60:

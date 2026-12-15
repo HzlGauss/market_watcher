@@ -288,6 +288,7 @@ DataFetcherThread ──(writes)──▶ SharedDataPool ◀──(reads)──�
 | `app/data_fetcher_thread.py` | `DataFetcherThread` — daemon thread that polls quotes every N seconds, refreshes K-lines every 10th cycle |
 | `app/analyzer.py` | Market sentiment scoring (0-100), dynamic threshold adjustment based on sentiment, anomaly detection (price change, volume, turnover, sector deviation, reversal) |
 | `app/technical.py` | Pure-Python technical indicators: RSI, MACD, KDJ, Bollinger Bands, OBV, support/resistance (swing + pivot), ATR. Also `fetch_historical_kline()` via Sina with AKShare fallback. |
+| `app/flow_shape.py` | 当日 1 分钟资金流序列 → 路径特征（上午/下午分段、峰值回吐、低点回补、尾盘/近30分钟、翻向次数、超大单vs大单、价流同步），供 closing/midday recap、intraday-signal、fund-flow、etf-holdings、local_query 共用；`read_series / compute_shape / classify_shape_signal / format_shape` |
 | `app/strategy.py` | Combination strategy engine — multi-indicator resonance signals (trend start, top escape, swing arbitrage, volume-price patterns). ~800 lines of signal logic. |
 | `app/ai_analyzer.py` | Builds structured prompts for DeepSeek, calls `LLMClient`. Analyzes market status, volume validation, strategy signal interpretation, key technical levels. |
 | `app/llm_client.py` | `LLMClient` — unified LLM wrapper with session reuse. Supports custom `LLM_BASE_URL` (Ollama, LM Studio, etc.) and SSL toggle. Contains `SYSTEM_PROMPTS` dict with 5 analyst personas. |

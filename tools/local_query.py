@@ -182,6 +182,18 @@ def main() -> int:
                     first = _f(seq[0][1]); last = _f(seq[-1][1])
                     if first is not None and last is not None:
                         print(f"  当日时序 {len(seq)} 条（1 分钟粒度）：主力净流入 {first/1e4:.0f}万 → {last/1e4:.0f}万")
+                    try:
+                        from app import flow_shape as _FS
+                        _series = _FS.read_series(bare, day, db_path=_FF)
+                        _shape = _FS.compute_shape(
+                            _series,
+                            session=_FS.guess_session(_series[-1]["ts"]) if _series else "intraday",
+                        )
+                        _stxt = _FS.format_shape(_shape)
+                        if _stxt:
+                            print(f"  分时资金路径: {_stxt}")
+                    except Exception:
+                        pass
             else:
                 print("  （本地无该标的资金流；盯盘每轮落 1 分钟序列，"
                       "收盘后可 py tools/backfill_intraday_flow.py 回补）")

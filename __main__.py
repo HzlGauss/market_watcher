@@ -635,6 +635,14 @@ def _run_once_new(config: Config, north_fetcher: NorthFlowFetcher, data_pool,
     except Exception as e:
         log.debug(f"写盘中信号日志失败: {e}")
 
+    # 分时资金形态（冲高派发 / 翻正回流 / 尾盘回流未翻正）落本地日志
+    try:
+        from app.alert_journal import record_flow_path_alerts
+        _fcodes = [(c, quote_map[c].name if c in quote_map else "") for c in flagged_codes]
+        record_flow_path_alerts(_fcodes, quote_map=quote_map, dedup_sec=1800)
+    except Exception as e:
+        log.debug(f"写分时资金形态日志失败: {e}")
+
     # 落盘北向资金轨迹（仅当有有效日期，即API成功返回）
     if north_data is not None and getattr(north_data, "date", ""):
         _append_north_flow(north_data)

@@ -277,6 +277,34 @@ def _local_flow_last(code):
         return None
 
 
+def _local_flow_series(code, day=None):
+    """本地当日 1 分钟资金流序列（委托 app.flow_shape.read_series：
+    只取五档完整快照、按分钟去重、ts 升序）。失败返回 []。"""
+    try:
+        from app import flow_shape as FS
+        return FS.read_series(code, day, db_path=_ROOT / "data" / "fund_flow_intraday.duckdb")
+    except Exception:
+        return []
+
+
+def _intraday_flow_shape(series, session="close"):
+    """当日 1 分钟资金流序列 → 路径特征（委托 app.flow_shape.compute_shape）。"""
+    try:
+        from app import flow_shape as FS
+        return FS.compute_shape(series, session=session)
+    except Exception:
+        return {}
+
+
+def _fmt_flow_shape(s):
+    """分时资金路径渲染成一行中文（委托 app.flow_shape.format_shape）。"""
+    try:
+        from app import flow_shape as FS
+        return FS.format_shape(s)
+    except Exception:
+        return ""
+
+
 def _local_flow_daily(code, days=6):
     """本地资金流逐日序列（fund_flow_intraday，东财源）：每个交易日首/末快照 main_net。
 
@@ -577,8 +605,8 @@ def _fetch_etf_share_weekly(mx, code, name):
 def _classify_intent(stage, box, flow, chg):
     """个股方向归类（概率化）：偏多 / 偏空 / 中性 / 无法判断。
 
-    资金流背离 + 连续性为主信号，阶段仅作位置/背景；不把技术阶段包装成确定主力意图。
-    返回 (direction, reason)。
+    资金流背离 + 分时资金路径 + 连续性为主信号，阶段仅作位置/背景；
+    不把技术阶段包装成确定主力意图。返回 (direction, reason)。
     """
     if stage is None or not stage.stage or stage.stage == "数据不足":
         return "无法判断", "缺阶段/K线数据"
@@ -605,13 +633,23 @@ def _classify_intent(stage, box, flow, chg):
         if today_main > 0 > chg:
             return "偏多", "价跌主力流入背离"
 
-    # ② 资金连续性 + 位置（连流入/流出为主信号）
+    # ② 分时资金路径（仅覆盖到尾盘时用）：冲高派发 / 尾盘由负转正回流
+    #    规则在 app.flow_shape.classify_shape_signal（供多 skill 复用）。
+    try:
+        from app import flow_shape as FS
+        shape_sig = FS.classify_shape_signal(flow.get("shape"), today_main)
+    except Exception:
+        shape_sig = None
+    if shape_sig is not None:
+        return shape_sig
+
+    # ③ 资金连续性 + 位置（连流入/流出为主信号）
     if is_high and out_flow:
         return "偏空", f"高位({pos:.0f}%)+主力连{consec}日流出"
     if is_low and in_flow:
         return "偏多", f"低位({pos:.0f}%)+主力连{consec}日流入"
 
-    # ③ 阶段背景（修正映射：技术超买是动量非顶部）
+    # ④ 阶段背景（修正映射：技术超买是动量非顶部）
     if st == "派发期":
         return "偏空", "派发期"
     if st == "赶顶期":
@@ -736,6 +774,10 @@ def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage
         if pers_txt:
             print(f"  资金持续性: {pers_txt}")
         print(f"  方向:{intent}")
+    # 分时资金路径（当日 1 分钟累计资金流）：时段分布 / 峰值回吐 / 尾盘 / 翻向 / 五档结构
+    shape_txt = _fmt_flow_shape(flow.get("shape"))
+    if shape_txt:
+        print(f"  分时资金路径: {shape_txt}")
     # 分时量价（5 分钟 K 线）：放量滞涨 / 放量止跌 / 量价配合，判当日派发与承接
     if vol_info and vol_info.get("ok"):
         vp = vol_info.get("vol_price") or ""
@@ -882,6 +924,11 @@ def main(argv=None):
 
         # 资金持续性 + 日内转向（本地逐日/逐笔序列，个股与 ETF 通用）
         flow["persistence"] = _flow_persistence(_local_flow_daily(code))
+        # 分时资金路径（当日 1 分钟累计序列：时段分布/峰值回吐/尾盘/翻向/五档结构）
+        try:
+            flow["shape"] = _intraday_flow_shape(_local_flow_series(code))
+        except Exception:
+            flow["shape"] = {}
 
         # 阶段定位（含资金轴）
         if klines and ts:

@@ -87,7 +87,7 @@ def _fetch_daily(code: str, market: str, days: int = 60):
 
 
 def _stag_badge(s) -> str:
-    """分时量价徽标：放量滞涨（派发）/ 放量止跌（承接），≥1 根即显式标注（≥2 根触发软提示）。"""
+    """分时量价/资金路径徽标：放量滞涨（派发）/ 放量止跌（承接）/ 分时资金路径方向。"""
     parts = []
     stag = getattr(s, "vol_stagflation_count", 0) or 0
     absn = getattr(s, "vol_absorption_count", 0) or 0
@@ -95,6 +95,9 @@ def _stag_badge(s) -> str:
         parts.append(f"分时放量滞涨{stag}根")
     if absn:
         parts.append(f"分时放量止跌{absn}根")
+    fp = getattr(s, "flow_path", "") or ""
+    if fp:
+        parts.append(f"资金路径:{fp}")
     return (" ｜" + "；".join(parts)) if parts else ""
 
 

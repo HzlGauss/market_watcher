@@ -1383,6 +1383,27 @@ def generate_midday_review(config: Config) -> Path | None:
 FUND_FLOW_DISPLAY_LIMIT = 15  # 主力资金动向表格最多展示的标的数（按主力净流入占比截断）
 
 
+def _flow_path_summaries(codes: list[str]) -> dict[str, str]:
+    """本地 1 分钟资金流路径短标签 {code: txt}（无数据不返回）。"""
+    try:
+        from app import flow_shape as FS
+    except Exception:
+        return {}
+    out: dict[str, str] = {}
+    for code in codes:
+        try:
+            series = FS.read_series(code)
+            if not series:
+                continue
+            shape = FS.compute_shape(series, session=FS.guess_session(series[-1]["ts"]))
+            txt = FS.format_shape_short(shape)
+            if txt:
+                out[code] = txt
+        except Exception:
+            continue
+    return out
+
+
 def _format_fund_flow_section(quotes: list[Quote], label: str = "自选标的", etf_flow_map: dict | None = None) -> tuple[str, str]:
     """生成主力资金流向摘要，返回 (数据区Markdown, LLM紧凑文本)
 
@@ -1500,6 +1521,19 @@ def _format_fund_flow_section(quotes: list[Quote], label: str = "自选标的", 
             sub_str = _etf_sub_str(q)
             md_lines.append(f"| {q.name}({q.code}) | {chg} | {inflow_str} | {pct:.1f}% | {sub_str} | {sig} |")
 
+    # 分时资金路径（本地 1 分钟资金流；东财回补或盯盘落库，无数据不显示）
+    path_tags = _flow_path_summaries([q.code for q, _ in scored[:FUND_FLOW_DISPLAY_LIMIT]])
+    if path_tags:
+        md_lines.append("")
+        md_lines.append("**分时资金路径（本地 1 分钟；尾盘/峰回吐/谷回补/翻向；不完整=未到尾盘仅参考）**")
+        md_lines.append("")
+        md_lines.append("| 标的 | 分时资金路径 |")
+        md_lines.append("|------|------|")
+        for q, _ in scored[:FUND_FLOW_DISPLAY_LIMIT]:
+            tag = path_tags.get(q.code)
+            if tag:
+                md_lines.append(f"| {q.name}({q.code}) | {tag} |")
+
     # 合计汇总
     if abs(total_inflow) >= 1e8:
         direction = "净流入" if total_inflow > 0 else "净流出"
@@ -1548,6 +1582,10 @@ def _format_fund_flow_section(quotes: list[Quote], label: str = "自选标的", 
     top_out_str = " ".join(f"{q.name}({pct:.0f}%)" for q, pct in top_out)
     llm_parts.append(f"流入前3: {top_in_str}")
     llm_parts.append(f"流出前3: {top_out_str}")
+    if path_tags:
+        _by_code = {q.code: q.name for q, _ in scored}
+        _path_txt = " ".join(f"{_by_code.get(c, c)}({t})" for c, t in list(path_tags.items())[:8])
+        llm_parts.append(f"分时资金路径: {_path_txt}")
 
     return md, "\n".join(llm_parts)
 

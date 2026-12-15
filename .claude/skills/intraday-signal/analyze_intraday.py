@@ -41,6 +41,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(_ROOT))
 
 from app.config import Config
+from app import flow_shape as FS
 from app.utils import load_env
 from app.models import WatchItem, Quote, FundFlowDetail, KlineData
 from app.helpers import _detect_market
@@ -241,7 +242,7 @@ def _print_fund_flow(code: str, market: str, ff: FundFlowDetail | None,
     print("=" * 72)
     if ff is None or not ff.is_valid:
         print("  ⚠️ 未查到当日资金流（非交易时段 / 无数据 / 该标的不支持拆单口径）")
-        return
+        return {}
     print(f"  主力 {_fmt_amount(ff.main_net)}  超大单 {_fmt_amount(ff.super_large_net)}  "
           f"大单 {_fmt_amount(ff.large_net)}  中单 {_fmt_amount(ff.medium_net)}  小单 {_fmt_amount(ff.small_net)}")
     print(f"  资金结构: {ff.flow_structure}")
@@ -252,56 +253,25 @@ def _print_fund_flow(code: str, market: str, ff: FundFlowDetail | None,
             pcts.append(f"{label}{p:+.1f}%")
     if pcts:
         print(f"  净占比: {'  '.join(pcts)}")
-    _print_flow_turning(series)
+    return _print_flow_turning(series)
 
 
-def _print_flow_turning(series: list[dict] | None) -> None:
-    """日内资金流转折（东财 1 分钟序列）：首→末、翻向时点、峰谷、近30分钟方向。
+def _print_flow_turning(series: list[dict] | None) -> dict:
+    """日内资金流路径（委托 app.flow_shape）：上午/下午分段、峰值及回吐比例、
+    低点及回补比例、近30分钟方向、翻向次数、超大单 vs 大单结构。
 
-    单点快照只能看到「现在是多少」，看不到「今天钱是怎么走进来的」——翻向时点
-    （由流入转流出/反之）与从峰值回落的幅度，才是判断「加仓/减仓」的确认项。
+    单点快照只能看到「现在是多少」，看不到「今天钱是怎么走进来的」——峰值回吐、
+    低点回补、翻向时点与近30分钟走向，才是判断「加仓/减仓」的确认项。
+    返回 shape dict（无数据返回 {}），供下方抄底信号等复用。
     """
-    pts = [(r.get("ts"), r.get("main")) for r in (series or [])
-           if r.get("ts") is not None and r.get("main") is not None]
-    if len(pts) < 3:
-        return
-    t0, v0 = pts[0]
-    t1, v1 = pts[-1]
-
-    def _wan(v: float) -> str:
-        return f"{v / 1e4:+.0f}万"
-
-    print(f"  日内时序: {len(pts)} 分钟  {t0:%H:%M} {_wan(v0)} → {t1:%H:%M} {_wan(v1)}"
-          f"（今日净变化 {_wan(v1 - v0)}）")
-
-    # 翻向：第一次符号翻转（由流入转流出 / 由流出转流入）
-    turn = None
-    for (pt, pv), (ct, cv) in zip(pts, pts[1:]):
-        if (pv > 0 > cv) or (pv < 0 < cv):
-            turn = (ct, pv, cv)
-            break
-    if turn:
-        ct, pv, cv = turn
-        arrow = "流入→流出（转空）" if pv > 0 else "流出→流入（转多）"
-        print(f"  日内转向: {ct:%H:%M} {arrow}  {_wan(pv)} → {_wan(cv)}")
-
-    # 峰谷：主力累计的最高/最低点，以及现值相对峰值的回落/相对谷值的反弹
-    peak_t, peak_v = max(pts, key=lambda x: x[1])
-    trough_t, trough_v = min(pts, key=lambda x: x[1])
-    print(f"  日内峰谷: 峰 {_wan(peak_v)}@{peak_t:%H:%M} / 谷 {_wan(trough_v)}@{trough_t:%H:%M}"
-          f"  |  现值较峰 {_wan(v1 - peak_v)}")
-
-    # 近 30 分钟方向
-    base = None
-    for pt, pv in reversed(pts):
-        if (t1 - pt).total_seconds() >= 1800:
-            base = (pt, pv)
-            break
-    if base is not None:
-        bt, bv = base
-        d30 = v1 - bv
-        tag = "走强" if d30 > 0 else ("走弱" if d30 < 0 else "走平")
-        print(f"  近30分钟: {_wan(d30)}（{bt:%H:%M}→{t1:%H:%M} {tag}）")
+    try:
+        shape = FS.compute_shape(series, session="intraday")
+        txt = FS.format_shape(shape)
+    except Exception:
+        return {}
+    if txt:
+        print(f"  分时资金路径: {txt}")
+    return shape
 
 
 def _print_daily_trend(code: str, market: str, days: int, q: Quote) -> list[KlineData] | None:
@@ -522,7 +492,7 @@ def _detect_reversal_pattern(klines: list[KlineData]) -> tuple[bool, str]:
 
 def _print_bottom_signal(code: str, market: str, days: int, q: Quote,
                          ff: FundFlowDetail | None, flow_sum: float | None,
-                         klines: list[KlineData] | None):
+                         klines: list[KlineData] | None, shape: dict | None = None):
     print()
     print("=" * 72)
     print("【7. 抄底信号测算（深度回撤 + 止跌确认）】")
@@ -580,6 +550,13 @@ def _print_bottom_signal(code: str, market: str, days: int, q: Quote,
     print(f"  技术超卖(RSI<30/KDJ J<0, 仅参考): {_chk(oversold)}  RSI {_f(tech.rsi, 0)}  KDJ J {_f(tech.kdj_j, 0)}")
     flow_txt = f"近5日主力 {flow_sum / 1e8:+.2f} 亿" if flow_sum is not None else "无数据"
     print(f"  资金背离吸筹(价跌主力流入, 仅参考): {_chk(flow_div)}  {flow_txt}")
+    # 分时资金路径信号（冲高派发 / 尾盘翻正回流），仅作参考不改变判定
+    try:
+        shape_sig = FS.classify_shape_signal(shape, ff.main_net if ff and ff.is_valid else None)
+    except Exception:
+        shape_sig = None
+    if shape_sig is not None:
+        print(f"  分时资金路径(仅参考): {shape_sig[0]} · {shape_sig[1]}")
     print(f"  靠近强支撑(支撑 {_f(tech.support, 3)}, 不作加分): {_chk(near_support)}")
 
     # ---- 聚合判定（回测校准：深度回撤为核心，止跌形态为正向确认）----
@@ -890,7 +867,7 @@ def main():
             ff = fetch_fund_flow_detail(code, market)
         except Exception:
             ff = None
-    _print_fund_flow(code, market, ff, series)
+    shape = _print_fund_flow(code, market, ff, series)
 
     # ---- 近 N 日 K 线 + 趋势 ----
     klines = _print_daily_trend(code, market, days, q)
@@ -912,7 +889,7 @@ def main():
     _print_intraday_volume(code, market, min_klines)
 
     # ---- 抄底信号测算（深度回撤 + 参考确认）----
-    _print_bottom_signal(code, market, days, q, ff, flow_sum, klines)
+    _print_bottom_signal(code, market, days, q, ff, flow_sum, klines, shape)
 
     return 0
 
