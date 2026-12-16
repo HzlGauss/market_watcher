@@ -17,6 +17,7 @@ from app.config import Config
 from app.utils import log
 from app.http_client import sina_client, eastmoney_client
 from app.helpers import _detect_market
+from app.flow_source_router import get_flow_router
 
 # ============================================================
 # 常量
@@ -31,6 +32,12 @@ STOCK_FLOW_HOSTS = (
     "https://push2delay.eastmoney.com/api/qt/stock/fflow/kline/get",
     "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
 )
+# 新浪实时五档资金流（股票+ETF 均可用、单请求、无 key；口径=3 秒快照法，≠东财 L2 逐笔）
+SINA_FLOW_REALTIME_API = (
+    "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+    "MoneyFlow.ssi_ssfx_flzjtj"
+)
+_SINA_FLOW_INTERVAL = 180  # 盘中新浪实时兜底轮询间隔（秒）
 TENCENT_API = "https://qt.gtimg.cn/q="
 
 
@@ -452,8 +459,10 @@ def fetch_main_net_inflow(code: str, market: str = "SH") -> Optional[float]:
     except Exception:
         pass  # 静默失败，走新浪兜底
 
-    # 东方财富断连，回退到新浪
-    sina_flow = _fetch_fund_flow_sina(code, market)
+    # 东方财富断连，回退到新浪（实时五档优先，日频仅作非实时时段兜底）
+    sina_flow = _fetch_fund_flow_sina_realtime(code, market)
+    if sina_flow is None:
+        sina_flow = _fetch_fund_flow_sina_daily(code, market)
     return sina_flow.main_net if sina_flow else None
 
 
@@ -492,6 +501,12 @@ def fetch_fund_flow_intraday_series(code: str, market: str = "SH",
     """
     if _is_hk(code, market):
         return None
+    # 当日粘性主源：东财已被判「今日不可用」→ 不再探测（统一由 router 状态驱动）
+    try:
+        if get_flow_router().is_eastmoney_demoted():
+            return None
+    except Exception:
+        pass
     secid = _get_secid(code, market)
     import requests
     headers = {
@@ -610,13 +625,16 @@ def _is_hk(code: str, market: str = "") -> bool:
 
 
 def fetch_fund_flow_detail(code: str, market: str = "SH",
-                           minute_retries: int = 1) -> Optional[FundFlowDetail]:
+                           minute_retries: int = 1,
+                           include_sina_rt: bool = True) -> Optional[FundFlowDetail]:
     """获取个股当日资金流向明细（超大单/大单/中单/小单）
 
     数据源优先级：
     1. 分钟级 fflow/kline/get（klt=1）—— 当日实时累计值，交易时段/收盘后均返回当日数据；
     2. 日线 fflow/daykline/get（klt=101）—— 仅含已收盘交易日，作为分钟级失败时的兜底；
-    3. 新浪资金流（带日期校验，拒绝非当日数据）。
+    3. 新浪实时五档（`include_sina_rt=True` 时）—— 东财全失败时的实时兜底，source=sina_rt，
+       口径为 3 秒快照法、与东财逐笔不同，仅作降级参考。
+       盯盘主链（enrich/BackgroundDataCache）会传 False，把妙想（东财口径）排在它前面。
 
     每条格式：日期,f52(主力),f53(小单),f54(中单),f55(大单),f56(超大单),
               f57(主力占比),f58(小单占比),f59(中单占比),f60(大单占比),f61(超大单占比)
@@ -626,6 +644,7 @@ def fetch_fund_flow_detail(code: str, market: str = "SH",
         market: 市场标识 (SH/SZ)
         minute_retries: 分钟级接口每个 host 的重试次数（东财空响应/断连都算失败）；
                         盯盘主循环已先抓过序列，传 0 控制单标的请求量。
+        include_sina_rt: 东财全失败后是否回退新浪实时五档（口径≠东财，调用方可自行决定顺序）
 
     Returns:
         FundFlowDetail 或 None（静默失败）
@@ -633,6 +652,14 @@ def fetch_fund_flow_detail(code: str, market: str = "SH",
     if _is_hk(code, market):
         log.debug(f"港股 {code} 无个股资金流数据源，跳过")
         return None
+
+    # 当日粘性主源：东财已被判「今日不可用」（降级后不回切）→ 不再探测东财，
+    # 直接走当日主源新浪实时（口径≠东财，见 FundFlowDetail.source_label）
+    try:
+        if get_flow_router().is_eastmoney_demoted():
+            return _fetch_fund_flow_sina_realtime(code, market) if include_sina_rt else None
+    except Exception:
+        pass
 
     # 优先分钟级实时接口（当日累计，交易时段/收盘后均返回当日数据）
     minute_flow = _fetch_fund_flow_minute(code, market, retries=minute_retries)
@@ -704,23 +731,114 @@ def fetch_fund_flow_detail(code: str, market: str = "SH",
     except Exception:
         pass  # 静默失败，走新浪兜底
 
-    # 东方财富断连，回退到新浪资金流（新浪无小单/中单/大单分类，拆单检测会退化）
-    return _fetch_fund_flow_sina(code, market)
+    # 东方财富断连，回退到新浪实时五档（口径≠东财；主链调用方常自行把妙想排前面）
+    if include_sina_rt:
+        return _fetch_fund_flow_sina_realtime(code, market)
+    return None
 
 
-def _fetch_fund_flow_sina(code: str, market: str = "SH") -> Optional[FundFlowDetail]:
-    """新浪资金流兜底（东方财富 fflow 断连时使用）
+def _flow_today_ready(now: Optional[datetime] = None) -> bool:
+    """当日实时资金流是否可取：A 股交易日且已过 09:15（盘前/周末返回 False）。
 
-    新浪接口提供：netamount(主力净流入)、r0_net(超大单净流入)。
-    不提供大单/中单/小单分类，故这些字段为 None（拆单检测无法用新浪兜底）。
-
-    Args:
-        code: 股票代码
-        market: 市场标识 (SH/SZ)
-
-    Returns:
-        FundFlowDetail 或 None（静默失败）
+    新浪实时五档接口不带日期字段，只能靠交易日历 + 时段判断数据是否属于今天，
+    避免把上一交易日收盘值当成「今日实时」。日历不可用时按「非周末即交易日」兜底。
     """
+    now = now or datetime.now()
+    if now.hour * 60 + now.minute < 9 * 60 + 15:
+        return False
+    try:
+        from app.hithink import is_trading_day
+        return is_trading_day(now.date())
+    except Exception:
+        return now.weekday() < 5
+
+
+def _is_trading_session_now(now: Optional[datetime] = None) -> bool:
+    """是否处于 A 股盘中时段（含集合竞价/尾盘缓冲），且当天是交易日。"""
+    now = now or datetime.now()
+    hm = now.hour * 60 + now.minute
+    if not ((9 * 60 + 15 <= hm <= 11 * 60 + 35) or (12 * 60 + 55 <= hm <= 15 * 60 + 5)):
+        return False
+    return _flow_today_ready(now)
+
+
+def _fetch_fund_flow_sina_realtime(code: str, market: str = "SH") -> Optional[FundFlowDetail]:
+    """新浪实时五档资金流（当日累计，股票 + 场内 ETF 均可用、单请求、无 key）
+
+    接口：`MoneyFlow.ssi_ssfx_flzjtj?daima=sh588200`
+      - r0/r1/r2/r3：超大单 / 大单 / 中单 / 小单的累计成交额（买+卖，元）
+      - r{i}_in / r{i}_out：各档主动买 / 主动卖金额（元）
+      - netamount：四档净流入之和（新浪口径的「资金净流入」）
+
+    主力净流入 = r0_net + r1_net（超大单 + 大单，与东财同一定义式）。
+    **口径注意**：新浪基于 3 秒快照分档，3 秒内多笔小单会被合并成「大单/超大单」，
+    与东财 L2 逐笔口径差异很大（ETF 尤甚，实测同一分钟可差 5 倍甚至反向），
+    只作东财 fflow 被封时的降级参考，不能与历史东财数值直接横比。
+
+    返回 source="sina_rt"；非交易日 / 盘前 / 无数据返回 None。
+    """
+    if _is_hk(code, market):
+        return None
+    if not _flow_today_ready():
+        return None
+    prefix = {"SH": "sh", "SZ": "sz", "BJ": "bj"}.get(str(market).upper(), "sh")
+    sina_code = f"{prefix}{code}"
+    try:
+        import requests
+        resp = requests.get(
+            SINA_FLOW_REALTIME_API, params={"daima": sina_code}, timeout=5,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        if not isinstance(data, dict):
+            return None
+
+        def _net(i: int) -> Optional[float]:
+            inn = _parse_float(data.get(f"r{i}_in"))
+            out = _parse_float(data.get(f"r{i}_out"))
+            if inn is None or out is None:
+                return None
+            return inn - out
+
+        super_large = _net(0)
+        large = _net(1)
+        medium = _net(2)
+        small = _net(3)
+        main = None
+        if super_large is not None and large is not None:
+            main = super_large + large
+        if main is None:
+            main = _parse_float(data.get("netamount"))
+        if main is None:
+            return None
+        # 净占比分母用四档累计成交额之和（≈总成交额，新浪未直接给总成交额字段）
+        totals = [_parse_float(data.get(f"r{i}")) for i in range(4)]
+        total = sum(t for t in totals if t is not None) or None
+
+        def _pct(v: Optional[float]) -> Optional[float]:
+            return (v / total * 100) if (v is not None and total) else None
+
+        return FundFlowDetail(
+            main_net=main,
+            super_large_net=super_large,
+            large_net=large,
+            medium_net=medium,
+            small_net=small,
+            main_pct=_pct(main),
+            super_large_pct=_pct(super_large),
+            large_pct=_pct(large),
+            medium_pct=_pct(medium),
+            small_pct=_pct(small),
+            source="sina_rt",
+        )
+    except Exception:
+        return None  # 静默失败
+
+
+def _fetch_fund_flow_sina_daily(code: str, market: str = "SH") -> Optional[FundFlowDetail]:
+    """新浪历史资金流（日频；交易时段返回上一交易日，带日期校验，仅非实时场合兜底）"""
     prefix = {"SH": "sh", "SZ": "sz"}.get(market, "sh")
     sina_code = f"{prefix}{code}"
     url = (
@@ -754,6 +872,14 @@ def _fetch_fund_flow_sina(code: str, market: str = "SH") -> Optional[FundFlowDet
         )
     except Exception:
         return None  # 静默失败
+
+
+def _fetch_fund_flow_sina(code: str, market: str = "SH") -> Optional[FundFlowDetail]:
+    """兼容别名：新浪兜底（实时五档优先，失败回退日频）"""
+    flow = _fetch_fund_flow_sina_realtime(code, market)
+    if flow is not None:
+        return flow
+    return _fetch_fund_flow_sina_daily(code, market)
 
 
 _mx_flow_client = None  # 妙想兜底复用 client（保留失效 key 状态，跨调用禁用额度用尽的 key）
@@ -799,7 +925,8 @@ def enrich_quotes_with_flow(quotes: list[Quote]) -> None:
     """为 Quote 列表批量补充资金流向明细（原地修改）
 
     使用线程池并发请求，每只股票独立请求东方财富资金流接口。
-    东财 fflow 全部失败（限频/断连）时回退到妙想（Miaoxiang，需 .env 配置 MX_APIKEY）。
+    当日粘性主源：东财连续失败降级后（见 app.flow_source_router）直接走新浪实时五档；
+    东财本轮失败时也回退新浪实时（口径≠东财，source=sina_rt）。妙想不进此主链。
     同时填充 main_net_inflow（向后兼容）和 fund_flow（资金明细）两个字段。
     """
     if not quotes:
@@ -808,10 +935,10 @@ def enrich_quotes_with_flow(quotes: list[Quote]) -> None:
     def _fetch_one(q: Quote) -> tuple[str, Optional[FundFlowDetail]]:
         time.sleep(0.3)  # 降低并发请求频率，避免触发东财限频
         market = "SH" if q.code.startswith(("6", "9")) else "SZ"
-        flow = fetch_fund_flow_detail(q.code, market)
-        # 东财 fflow 全部失败时，用妙想兜底（独立数据源，可交叉验证）
+        # 当日粘性主源：东财（未降级时探测）→ 东财主源降级后直接新浪实时
+        flow = fetch_fund_flow_detail(q.code, market, include_sina_rt=False)
         if flow is None:
-            flow = fetch_fund_flow_miaoxiang(q.code, market, q.name)
+            flow = _fetch_fund_flow_sina_realtime(q.code, market)
         return (q.code, flow)
 
     try:
@@ -1473,11 +1600,13 @@ class BackgroundDataCache:
         self._cache: Dict[str, Dict[str, Optional[float | FundFlowDetail]]] = {}
         self._last_update: float = 0.0
         self._flow_cursor: int = 0  # 资金流刷新轮转起点（避免封禁提前结束时尾部标的永远扫不到）
+        self._flow_ts: Dict[str, float] = {}  # 各标的上一次东财口径资金流更新时间（判断是否过期）
 
         # 控制线程
         self._stop_event = threading.Event()
         self._tencent_thread: Optional[threading.Thread] = None  # 量比、换手率线程
-        self._flow_thread: Optional[threading.Thread] = None     # 主力净流入线程
+        self._flow_thread: Optional[threading.Thread] = None     # 主力净流入线程（东财→新浪实时，粘性主源）
+        self._sina_thread: Optional[threading.Thread] = None     # 盘中新浪实时五档兜底线程
 
     def start(self) -> None:
         """启动后台刷新线程"""
@@ -1486,11 +1615,13 @@ class BackgroundDataCache:
         if self._flow_thread and self._flow_thread.is_alive():
             return
         self._stop_event.clear()
-        # 启动两个独立线程：一个获取量比/换手率，一个获取主力净流入
+        # 启动独立线程：量比/换手率、主力净流入（东财→妙想→新浪）、盘中新浪实时兜底
         self._tencent_thread = threading.Thread(target=self._run_tencent, daemon=True)
         self._tencent_thread.start()
         self._flow_thread = threading.Thread(target=self._run_flow, daemon=True)
         self._flow_thread.start()
+        self._sina_thread = threading.Thread(target=self._run_sina_flow, daemon=True)
+        self._sina_thread.start()
         # 立即获取一次量比和换手率 + 主力资金流向
         self._refresh_tencent()
         try:
@@ -1505,6 +1636,8 @@ class BackgroundDataCache:
             self._tencent_thread.join(timeout=3)
         if self._flow_thread:
             self._flow_thread.join(timeout=3)
+        if self._sina_thread:
+            self._sina_thread.join(timeout=3)
 
     def get_data(self, code: str) -> Dict[str, Optional[float]]:
         """获取指定代码的缓存数据"""
@@ -1534,7 +1667,7 @@ class BackgroundDataCache:
                 time.sleep(1)
 
     def _run_flow(self) -> None:
-        """后台刷新循环：主力净流入（东方财富）"""
+        """后台刷新循环：主力净流入（当日粘性主源：东财 fflow，降级后新浪实时）"""
         # 首次等待5秒再开始（start()中已做一次即时获取）
         for _ in range(5):
             if self._stop_event.is_set():
@@ -1552,6 +1685,63 @@ class BackgroundDataCache:
                 if self._stop_event.is_set():
                     break
                 time.sleep(1)
+
+    def _run_sina_flow(self) -> None:
+        """盘中新浪实时五档兜底轮询（东财被封时的低延迟补点，口径≠东财）"""
+        for _ in range(3):
+            if self._stop_event.is_set():
+                return
+            time.sleep(1)
+        while not self._stop_event.is_set():
+            try:
+                self._refresh_sina_flow()
+            except Exception:
+                pass  # 静默失败
+            for _ in range(_SINA_FLOW_INTERVAL):
+                if self._stop_event.is_set():
+                    break
+                time.sleep(1)
+
+    def _refresh_sina_flow(self) -> None:
+        """盘中新浪实时五档轮询（仅当日东财主源已降级时启用）
+
+        当日粘性主源：东财 fflow 连续失败达到阈值被判「今日不可用」后，主源降为新浪实时
+        （source=sina_rt），本线程每 180s 给所有标的补实时五档快照并落库，直到跨日重置。
+        未降级时不跑（避免两口径同时写、界面来回跳）；东财已降级后不再回切。
+        """
+        if not self._items or not _is_trading_session_now():
+            return
+        try:
+            if not get_flow_router().is_eastmoney_demoted():
+                return
+        except Exception:
+            return
+        for item in self._items:
+            if self._stop_event.is_set():
+                return
+            now_ts = time.time()
+            with self._lock:
+                cur_ts = self._flow_ts.get(item.code, 0.0)
+            if now_ts - cur_ts < 120:  # 120s 内刚由其它路径更新过，不重复请求
+                continue
+            flow = _fetch_fund_flow_sina_realtime(item.code, item.market)
+            if flow is None:
+                time.sleep(0.3 + random.random() * 0.3)
+                continue
+            with self._lock:
+                if item.code not in self._cache:
+                    self._cache[item.code] = {"volume_ratio": None, "turnover_rate": None, "main_net_inflow": None, "bid_volume": None, "ask_volume": None, "bid_ask_ratio": None, "bid_ask_diff": None, "price": None, "pre_close": None, "change_pct": None, "amount": None, "fund_flow": None}
+                self._cache[item.code]["fund_flow"] = flow
+                if flow.main_net is not None:
+                    self._cache[item.code]["main_net_inflow"] = flow.main_net
+                self._flow_ts[item.code] = time.time()
+                cached = self._cache[item.code].copy()
+            try:
+                from app.intraday_store import write_snapshot
+                write_snapshot(item.code, item.name, flow, cached)
+            except Exception:
+                pass  # 落库失败不影响盯盘主流程
+            time.sleep(0.3 + random.random() * 0.3)
 
     def _refresh_tencent(self) -> None:
         """刷新量比和换手率（腾讯财经）"""
@@ -1593,54 +1783,65 @@ class BackgroundDataCache:
             self._last_update = time.time()
 
     def _refresh_flow(self) -> None:
-        """刷新资金流向明细（东财主源，反爬不稳定时回退妙想；静默失败）
+        """刷新资金流向：当日粘性主源（东财 fflow → 降级后新浪实时），不来回切。
 
-        东财 fflow 为 IP 级封禁（RemoteDisconnected 间歇窗口），连续多只失败即判进入
-        封禁窗口，提前结束本轮，避免空转剩余标的进一步加剧封禁。
-
-        每轮从不同标的开始（轮转起点），否则固定从第一只扫，一旦提前结束，
-        列表尾部的标的本轮永远轮不到，落库时序长期缺档。
-
-        成功拿到东财 1 分钟序列时，整段序列写入 duckdb（按分钟去重），
-        使落库完整度不再依赖 900s 的采样间隔——一次成功即补齐全天。
+        东财 fflow 为 IP 级封禁、按请求随机失败：
+          - 单次失败先重试（二抽），成功即清零「连续失败」计数 —— 不因随机断连误降级；
+          - 同一标的两次都失败计 1 次失败；连续 FAIL_THRESHOLD（默认 3）次失败 → 当日主源
+            永久降级为新浪实时（写 state/flow_primary_source.json），**当日不回切**，
+            次日首次访问自动重置重新选举；
+          - 降级后本轮及后续周期只走新浪实时（180s 线程同时在跑），不再探测东财（省请求）。
+        另：降级前成功拿到东财 1 分钟序列时整段写入 duckdb（按分钟去重，一次成功补齐全天）。
+        每轮从不同标的开始（轮转起点），避免尾部标的长期轮不到。
         """
         if not self._items:
             return
-
+        router = get_flow_router()
         n = len(self._items)
         start = (getattr(self, "_flow_cursor", 0)) % n
         ordered = self._items[start:] + self._items[:start]
         self._flow_cursor = (start + 1) % n
 
-        consecutive_fail = 0
         for item in ordered:
             if self._stop_event.is_set():
                 return
             code = item.code
-            # 先尝试拿当日全量 1 分钟序列：retries=0 快速失败（东财对单个请求是按
-            # IP 随机断连/返回空，单次成败约五五开），失败后补一次「二抽」，
-            # 命中即把全天分钟序列落库；两次都空才走单点兜底。
             series = None
-            try:
-                series = fetch_fund_flow_intraday_series(code, item.market, retries=0)
-                if not series:
-                    time.sleep(0.5 + random.random())
+            detail = None
+            used_sina = False
+            if not router.is_eastmoney_demoted():
+                # 先尝试拿当日全量 1 分钟序列：retries=0 快速失败，失败后补一次「二抽」
+                try:
                     series = fetch_fund_flow_intraday_series(code, item.market, retries=0)
-            except Exception:
-                series = None
-            if series:
-                detail = fund_flow_detail_from_series(series)
-            else:
-                # 东财分钟序列不可用：单点明细（日线兜底）→ 妙想独立数据源。
-                # minute_retries=0：上面已抽过两次序列，这里不再重复重试，控制请求量。
-                detail = fetch_fund_flow_detail(code, item.market, minute_retries=0)
-                if detail is None:
-                    detail = fetch_fund_flow_miaoxiang(code, item.market, item.name)
+                    if not series:
+                        time.sleep(0.5 + random.random())
+                        series = fetch_fund_flow_intraday_series(code, item.market, retries=0)
+                except Exception:
+                    series = None
+                if series:
+                    router.record_eastmoney_success()
+                    detail = fund_flow_detail_from_series(series)
+                else:
+                    newly = router.record_eastmoney_failure()
+                    if newly:
+                        log.warning(
+                            "资金流主源降级：东财 fflow 连续失败，今日改用新浪实时五档"
+                            "（3 秒快照口径，与东财逐笔不可横比；次日自动重置重新选举）"
+                        )
+                    elif not router.is_eastmoney_demoted():
+                        # 未达降级阈值：本轮该标的先跳过（保留旧缓存，避免口径抖动）
+                        time.sleep(2.0 + random.random() * 2.0)
+                        continue
+            if router.is_eastmoney_demoted():
+                # 当日主源已是新浪实时（或刚降级）：用新浪实时补当前值
+                detail = _fetch_fund_flow_sina_realtime(code, item.market)
+                used_sina = True
             with self._lock:
                 if code not in self._cache:
                     self._cache[code] = {"volume_ratio": None, "turnover_rate": None, "main_net_inflow": None, "bid_volume": None, "ask_volume": None, "bid_ask_ratio": None, "bid_ask_diff": None, "price": None, "pre_close": None, "change_pct": None, "amount": None, "fund_flow": None}
                 if detail is not None:
                     self._cache[code]["fund_flow"] = detail
+                    self._flow_ts[code] = time.time()
                     # 向后兼容：同时存 main_net_inflow
                     if detail.main_net is not None:
                         self._cache[code]["main_net_inflow"] = detail.main_net
@@ -1649,7 +1850,6 @@ class BackgroundDataCache:
                 cached = self._cache.get(code) or {}
             # 落库日内时序（含来源标注），供 skill 复用当日盘中历史
             if detail is not None:
-                consecutive_fail = 0
                 try:
                     from app.intraday_store import write_series, write_snapshot
                     if series:
@@ -1658,15 +1858,11 @@ class BackgroundDataCache:
                         write_snapshot(code, item.name, detail, cached)
                 except Exception:
                     pass  # 落库失败不影响盯盘主流程
+            # 降级后新浪请求便宜（无封禁），间隔短些；东财窗口保持 2~4s 抖动
+            if used_sina:
+                time.sleep(0.3 + random.random() * 0.3)
             else:
-                consecutive_fail += 1
-                # 连续多只失败 → 判进入东财封禁窗口，本轮提前结束（避免空转加剧封禁）。
-                # 阈值不能太低：失败多为随机断连，4 只连败就整轮终止会让队列后段标的
-                # 长期饿死（今日多只标的只有 1~2 条快照即由此而来），放到 8 更稳。
-                if consecutive_fail >= 8:
-                    log.warning(f"资金流连续 {consecutive_fail} 只抓取失败，疑似东财 fflow 封禁窗口，本轮提前结束")
-                    return
-            time.sleep(2.0 + random.random() * 2.0)  # 请求间隔 2~4s 随机抖动，降低触发 IP 封禁概率
+                time.sleep(2.0 + random.random() * 2.0)
 
 
 # ============================================================

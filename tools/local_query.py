@@ -159,6 +159,22 @@ def main() -> int:
                 row = None
                 seq: list = []
                 if day is not None:
+                    # 同一天可能同时存在东财 1 分钟 / 腾讯分笔重算 / 新浪实时 多个来源：
+                    # 只取「最完整的一个来源」展示，不把不同口径拼成一条时序。
+                    _src = None
+                    try:
+                        from app.intraday_store import pick_day_source
+                        _pref = None
+                        try:
+                            from app.flow_source_router import get_flow_router
+                            _pref = get_flow_router().preferred_series_source(day)
+                        except Exception:
+                            _pref = None
+                        _src = pick_day_source(bare, day, db_path=_FF, preferred_source=_pref)
+                    except Exception:
+                        _src = None
+                    _src_flt = " AND COALESCE(source, 'eastmoney') = ?" if _src else ""
+                    _p = [bare, day] + ([_src] if _src else [])
                     # 东财 1 分钟序列的落库行只有 5 档净流入（price/change_pct 为 NULL），
                     # 涨跌幅/换手/量比必须用 arg_max 取当日最近一个「有值」的快照，
                     # 不能直接读末行（否则全是 --）。DuckDB 的 arg_max 会跳过 NULL。
@@ -167,11 +183,11 @@ def main() -> int:
                         "arg_max(large_net, ts), arg_max(medium_net, ts), arg_max(small_net, ts), "
                         "arg_max(source, ts), arg_max(change_pct, ts), "
                         "arg_max(turnover_rate, ts), arg_max(volume_ratio, ts) "
-                        "FROM fund_flow_intraday WHERE code=? AND ts::date=?", [bare, day],
+                        "FROM fund_flow_intraday WHERE code=? AND ts::date=?" + _src_flt, _p,
                     ).fetchone()
                     seq = con.execute(
                         "SELECT ts, main_net FROM fund_flow_intraday "
-                        "WHERE code=? AND ts::date=? ORDER BY ts", [bare, day],
+                        "WHERE code=? AND ts::date=?" + _src_flt + " ORDER BY ts", _p,
                     ).fetchall()
             if row and row[0] is not None:
                 ts_, main, sl, lg, md, sm, src, chg, to, vr = row

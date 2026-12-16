@@ -152,9 +152,13 @@ def print_quotes_table(quotes: list[Quote]) -> None:
                 flow_str = f"{Color.RED}{flow_str}{Color.RESET}"
             elif flow_val < 0:
                 flow_str = f"{Color.GREEN}{flow_str}{Color.RESET}"
-            # 妙想数据源标注：东财与妙想的主力划分口径可能不一致
+            # 非东财口径数据源标注：妙想(东财口径)/新浪实时/腾讯分笔 与东财逐笔口径可能不一致
             if q.fund_flow is not None and q.fund_flow.source == "miaoxiang":
                 flow_str += f"{Color.YELLOW}〔妙〕{Color.RESET}"
+            elif q.fund_flow is not None and q.fund_flow.source == "sina_rt":
+                flow_str += f"{Color.YELLOW}〔新〕{Color.RESET}"
+            elif q.fund_flow is not None and q.fund_flow.source == "tencent_tick":
+                flow_str += f"{Color.YELLOW}〔腾〕{Color.RESET}"
         else:
             flow_str = f"{Color.DIM}  ---  {Color.RESET}"
 

@@ -82,21 +82,48 @@ def read_series(code: str, day=None, db_path=None) -> list[dict]:
     """读本地 fund_flow_intraday.duckdb 当日 1 分钟资金流（仅五档完整快照，按分钟去重）。
 
     与 _local_flow_last 同口径剔除收盘后残缺快照；返回 normalize_series 的格式。
+    同一天可能因东财封禁同时存在多个来源（东财 1 分钟 / 腾讯分笔重算 / 新浪实时快照），
+    这里按「去重分钟数最多、再来源优先级」只取一个来源，**不把不同口径拼成一条线**。
     无 duckdb / 无数据 / 查询失败返回 []。
     """
     path = Path(db_path) if db_path else _DB
+    day = day or date.today()
     try:
         import duckdb
+    except Exception:
+        return []
+    chosen = None
+    try:
+        from app.flow_source_router import get_flow_router
+        from app.intraday_store import pick_day_source
+        preferred = None
+        try:
+            preferred = get_flow_router().preferred_series_source(day)
+        except Exception:
+            preferred = None
+        chosen = pick_day_source(code, day, db_path=path, preferred_source=preferred)
+    except Exception:
+        chosen = None
+    try:
         con = duckdb.connect(str(path), read_only=True)
         try:
-            rows = con.execute(
+            try:
+                cols = {r[0] for r in con.execute("DESCRIBE fund_flow_intraday").fetchall()}
+            except Exception:
+                cols = set()
+            base = (
                 "SELECT ts, main_net, super_large_net, large_net, medium_net, small_net, change_pct "
                 "FROM fund_flow_intraday "
                 "WHERE code = ? AND CAST(ts AS DATE) = ? AND main_net IS NOT NULL "
                 "AND large_net IS NOT NULL AND medium_net IS NOT NULL AND small_net IS NOT NULL "
-                "ORDER BY ts",
-                [code, day or date.today()],
-            ).fetchall()
+            )
+            if chosen and "source" in cols:
+                rows = con.execute(
+                    base + "AND COALESCE(source, 'eastmoney') = ? ORDER BY ts",
+                    [code, day, chosen],
+                ).fetchall()
+            else:
+                rows = con.execute(base + "ORDER BY ts", [code, day]).fetchall()
         finally:
             con.close()
     except Exception:
