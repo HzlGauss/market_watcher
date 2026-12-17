@@ -12,6 +12,7 @@ API 域名：https://mkapi2.dfcfs.com
 
 from __future__ import annotations
 from typing import Optional, Any
+from datetime import date
 import time
 import requests
 
@@ -156,14 +157,15 @@ class MXClient:
     # ---- 1.5 个股资金流 ----
 
     def stock_fund_flow(self, code: str, name: str = "") -> Optional["FundFlowDetail"]:
-        """查询个股当日实时资金流向（4 档分类），返回 FundFlowDetail
+        """查询个股/ETF 当日实时资金流向（5 档分类），返回 FundFlowDetail（source=miaoxiang 由调用方标注）
 
-        通过自然语言 query 接口查询，解析 rawTable 中的主力/超大单/大单/中单/小单净流入。
-        字段码前缀映射：ZLJE=主力、CDDJE=超大单、DDJE=大单、ZDJE=中单、XDJE=小单。
+        优先走 `query_structured`（列名可读，股票与场内 ETF 均适用）解析今日 5 档净流入；
+        失败再回退 `query` rawTable 字段码解析（ZLJE=主力、CDDJE=超大单、DDJE=大单、
+        ZDJE=中单、XDJE=小单；新接口返回数字字段码时按已知 ID 映射）。
 
         Args:
-            code: 6 位 A 股代码
-            name: 股票名称（可选，提升查询精度）
+            code: 6 位 A 股/ETF 代码
+            name: 名称（可选，提升查询精度）
 
         Returns:
             FundFlowDetail 或 None（无 key / 查询失败 / 无数据）
@@ -171,10 +173,57 @@ class MXClient:
         from app.models import FundFlowDetail
 
         query_text = f"{code} {name} 今日资金流向 主力 超大单 大单 中单 小单".strip()
-        result = self.query(query_text)
-        if not result or result.get("status") != 0:
-            return None
+        today = date.today().strftime("%Y-%m-%d")
+        _NAME_COLS = {
+            "main": ("主力净流入资金", "主力净流入"),
+            "super": ("超大单净流入资金", "超大单净流入"),
+            "large": ("大单净流入资金", "大单净流入"),
+            "medium": ("中单净流入资金", "中单净流入"),
+            "small": ("小单净流入资金", "小单净流入"),
+        }
+
+        # ---- 1) query_structured：按列名解析（股票/ETF 通用）----
         try:
+            best = None
+            best_score = -1
+            for t in self.query_structured(query_text):
+                cols = t.get("columns") or []
+                if "日期" not in cols:
+                    continue
+                for r in t.get("rows") or []:
+                    d = str(r.get("日期") or "")
+                    if today not in d:
+                        continue  # 只取今天（避免盘前拿到上一交易日）
+                    vals = {}
+                    for key, names in _NAME_COLS.items():
+                        v = None
+                        for n in names:
+                            if n in r:
+                                v = self._parse_amount(r.get(n))
+                                break
+                        vals[key] = v
+                    main = vals["main"]
+                    if main is None and (vals["super"] is not None or vals["large"] is not None):
+                        main = (vals["super"] or 0.0) + (vals["large"] or 0.0)
+                    if main is None:
+                        continue
+                    score = sum(1 for v in vals.values() if v is not None)
+                    if score > best_score:
+                        best_score = score
+                        best = (main, vals["super"], vals["large"], vals["medium"], vals["small"])
+            if best is not None:
+                return FundFlowDetail(
+                    main_net=best[0], super_large_net=best[1], large_net=best[2],
+                    medium_net=best[3], small_net=best[4],
+                )
+        except Exception as e:
+            log.debug(f"妙想个股资金流 structured 解析失败 {code}: {e}")
+
+        # ---- 2) 回退 rawTable（旧字段码前缀 / 数字字段 ID）----
+        try:
+            result = self.query(query_text)
+            if not result or result.get("status") != 0:
+                return None
             dto_list = (
                 (result.get("data") or {}).get("data", {})
                 .get("searchDataResultDTO", {})
@@ -187,20 +236,28 @@ class MXClient:
                 return None
 
             head = raw.get("headName") or []
-            # 定位目标证券所在列：headName 含代码（如 "沃尔核材(002130.SZ)"）时精确匹配，
-            # 否则取最后一列（单证券时 headName 为日期，仅一列）。
+            # 定位目标证券/今日所在列；逗号分隔多日期时 headName[0] 为最新（今日）
             col = 0
             for i, h in enumerate(head):
-                if code in str(h):
+                if code in str(h) or today in str(h):
                     col = i
                     break
             else:
                 col = len(head) - 1 if head else 0
 
+            _FIELD_IDS = {
+                "ZLJE": "100000000006404", "CDDJE": "100000000021528",
+                "DDJE": "100000000021529", "ZDJE": "100000000027619",
+                "XDJE": "100000000027620",
+            }
+
             def _val(prefix: str) -> Optional[float]:
-                """按字段码前缀取目标列数值（元）"""
+                """按字段码前缀/已知数字字段 ID 取目标列数值（元）"""
+                fid = _FIELD_IDS.get(prefix)
                 for k, vals in raw.items():
-                    if k == "headName" or not str(k).startswith(prefix):
+                    if k == "headName":
+                        continue
+                    if not (str(k).startswith(prefix) or (fid and str(k) == fid)):
                         continue
                     if isinstance(vals, list) and vals:
                         idx = col if col < len(vals) else len(vals) - 1

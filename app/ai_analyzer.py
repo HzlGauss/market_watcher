@@ -20,6 +20,7 @@ def _format_flow_breakdown_for_llm(quotes: list[Quote]) -> str:
     total_md = 0.0  # 中单
     total_sm = 0.0  # 小单
     total_overall = 0.0  # 总体净流入（超大+大+中+小）
+    total_main_alt = 0.0  # 非东财口径（新浪实时/腾讯分笔）的主力合计
     inst_count = 0   # 机构主导标的数
     retail_count = 0 # 散户主导标的数
     dist_count = 0   # 出货标的数
@@ -28,23 +29,28 @@ def _format_flow_breakdown_for_llm(quotes: list[Quote]) -> str:
     for q in quotes:
         ff = q.fund_flow
         if ff:
-            if ff.super_large_net is not None:
-                total_sl += ff.super_large_net
+            if ff.is_eastmoney_caliber:
+                if ff.super_large_net is not None:
+                    total_sl += ff.super_large_net
+                    has_data = True
+                if ff.large_net is not None:
+                    total_lg += ff.large_net
+                if ff.medium_net is not None:
+                    total_md += ff.medium_net
+                if ff.small_net is not None:
+                    total_sm += ff.small_net
+                if ff.total_net is not None:
+                    total_overall += ff.total_net
+                if ff.is_institution_driven:
+                    inst_count += 1
+                if ff.is_distribution:
+                    dist_count += 1
+                if ff.is_retail_driven:
+                    retail_count += 1
+            elif ff.main_net is not None:
+                # 3 秒快照口径五档结构失真（小单/中单≈0），只汇总主力，不输出结构标签
+                total_main_alt += ff.main_net
                 has_data = True
-            if ff.large_net is not None:
-                total_lg += ff.large_net
-            if ff.medium_net is not None:
-                total_md += ff.medium_net
-            if ff.small_net is not None:
-                total_sm += ff.small_net
-            if ff.total_net is not None:
-                total_overall += ff.total_net
-            if ff.is_institution_driven:
-                inst_count += 1
-            if ff.is_distribution:
-                dist_count += 1
-            if ff.is_retail_driven:
-                retail_count += 1
 
     if not has_data:
         return "暂无资金结构数据"
@@ -62,6 +68,10 @@ def _format_flow_breakdown_for_llm(quotes: list[Quote]) -> str:
         parts.append(f"散户{total_sm/1e8:+.2f}亿")
     elif abs(total_sm) >= 1e6:
         parts.append(f"散户{total_sm/1e4:+.0f}万")
+    if abs(total_main_alt) >= 1e8:
+        parts.append(f"主力合计(快照口径){total_main_alt/1e8:+.2f}亿")
+    elif abs(total_main_alt) >= 1e6:
+        parts.append(f"主力合计(快照口径){total_main_alt/1e4:+.0f}万")
 
     if inst_count > 0:
         parts.append(f"{inst_count}只机构主导")

@@ -129,7 +129,17 @@ def read_series(code: str, day=None, db_path=None) -> list[dict]:
     except Exception:
         return []
     cols = ("ts", "main", "super_large", "large", "medium", "small", "change_pct")
-    return normalize_series([dict(zip(cols, r)) for r in rows])
+    pts = normalize_series([dict(zip(cols, r)) for r in rows])
+    src = (chosen or "eastmoney").strip().lower()
+    if src not in ("eastmoney", "miaoxiang"):
+        # 3 秒快照口径（新浪实时/腾讯分笔）五档结构失真（小单/中单≈0、超大/大单拆分不同）：
+        # 关闭五档结构字段，只保留主力累计方向的路径特征（峰值回吐/翻向/尾盘等）
+        for p in pts:
+            p["super_large"] = None
+            p["large"] = None
+            p["medium"] = None
+            p["small"] = None
+    return pts
 
 
 def read_shape_for(code: str, day=None, session: str = "intraday") -> dict:
