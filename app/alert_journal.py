@@ -219,6 +219,59 @@ def record_alerts(alerts, quote_map: dict) -> int:
     return written
 
 
+def record_flow_path_alerts(codes, quote_map: Optional[dict] = None,
+                            dedup_sec: float = 1800.0) -> int:
+    """分时资金形态提醒（冲高派发 / 翻正回流 / 尾盘回流未翻正）→ 日志。
+
+    用本地 1 分钟资金流序列计算路径特征（app.flow_shape），仅在出现明确形态时落库；
+    category = "分时资金形态"，direction 按 偏空→bear / 偏多→bull / 中性→neutral。
+    同一 (代码, 类别, 方向) 在 dedup_sec 内只记一次。返回实际写入条数。
+    """
+    try:
+        from app import flow_shape as FS
+    except Exception:
+        return 0
+    written = 0
+    for item in codes or []:
+        if isinstance(item, (tuple, list)):
+            code = str(item[0] or "").strip()
+            name = str(item[1] or "").strip() if len(item) > 1 else ""
+        else:
+            code, name = str(item or "").strip(), ""
+        if not code:
+            continue
+        try:
+            series = FS.read_series(code)
+            if not series:
+                continue
+            shape = FS.compute_shape(series, session=FS.guess_session(series[-1]["ts"]))
+            sig = FS.classify_shape_signal(shape, shape.get("last_main"))
+            if not sig:
+                continue
+            direction_text, reason = sig
+            direction = {"偏空": "bear", "偏多": "bull"}.get(direction_text, "neutral")
+            q = (quote_map or {}).get(code)
+            q_name = name or (getattr(q, "name", "") if q is not None else "")
+            ok = record(
+                code, q_name, "分时资金形态", direction, reason,
+                price=getattr(q, "price", None) if q is not None else None,
+                change_pct=getattr(q, "change_pct", None) if q is not None else None,
+                main_net=shape.get("last_main"),
+                extra={
+                    "peak_giveback": shape.get("peak_giveback"),
+                    "trough_recovery": shape.get("trough_recovery"),
+                    "tail_delta": shape.get("tail_delta"),
+                    "last30_delta": shape.get("last30_delta"),
+                    "turns": shape.get("turns"),
+                },
+                dedup_sec=dedup_sec,
+            )
+            written += 1 if ok else 0
+        except Exception:
+            continue
+    return written
+
+
 def record_position_signals(signals, dedup_sec: float = 1800.0) -> int:
     """把加减仓信号（PositionSignal）落库。返回实际写入条数。"""
     written = 0

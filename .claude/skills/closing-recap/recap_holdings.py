@@ -245,6 +245,16 @@ def _local_close_drift(code):
         return None, None
 
 
+def _local_flow_source_tag(src) -> str:
+    """本地落库来源 → 展示标签（东财口径标「本地」，异口径明确标出，避免误当东财数值）。"""
+    s = str(src or "eastmoney").lower()
+    if s == "sina_rt":
+        return "本地·新浪实时"
+    if s == "tencent_tick":
+        return "本地·腾讯分笔"
+    return "本地"
+
+
 def _local_flow_last(code):
     """本地当日资金流最后一条快照：data/fund_flow_intraday.duckdb（东财源）。
     只取今天的记录（避免把上一交易日数据当今日）；返回 dict
@@ -253,7 +263,9 @@ def _local_flow_last(code):
 
     收盘后（16:1x）东财分钟接口会追加一条**残缺快照**（大单/中单/小单为 N/A，
     且「主力」值与 15:0x 完整快照严重背离，偶见符号翻转），不可信，故优先取
-    五档完整的最后一条，仅在该日无完整快照时才回退到最后一条。"""
+    五档完整的最后一条，仅在该日无完整快照时才回退到最后一条。
+    同一天可能并存异口径来源（新浪实时/腾讯分笔），优先东财口径（eastmoney/miaoxiang），
+    当日完全没有东财口径时才回退到其它来源并带 source 标记。"""
     try:
         import duckdb
         con = duckdb.connect(str(_ROOT / "data" / "fund_flow_intraday.duckdb"), read_only=True)
@@ -263,7 +275,9 @@ def _local_flow_last(code):
                 "price, change_pct, pre_close, ts, source "
                 "FROM fund_flow_intraday WHERE code = ? AND CAST(ts AS DATE) = ? "
                 "ORDER BY (large_net IS NOT NULL AND medium_net IS NOT NULL "
-                "AND small_net IS NOT NULL) DESC, ts DESC LIMIT 1",
+                "AND small_net IS NOT NULL) DESC, "
+                "(COALESCE(source, 'eastmoney') IN ('eastmoney', 'miaoxiang')) DESC, "
+                "ts DESC LIMIT 1",
                 [code, date.today()],
             ).fetchone()
         finally:
@@ -277,6 +291,34 @@ def _local_flow_last(code):
         return None
 
 
+def _local_flow_series(code, day=None):
+    """本地当日 1 分钟资金流序列（委托 app.flow_shape.read_series：
+    只取五档完整快照、按分钟去重、ts 升序）。失败返回 []。"""
+    try:
+        from app import flow_shape as FS
+        return FS.read_series(code, day, db_path=_ROOT / "data" / "fund_flow_intraday.duckdb")
+    except Exception:
+        return []
+
+
+def _intraday_flow_shape(series, session="close"):
+    """当日 1 分钟资金流序列 → 路径特征（委托 app.flow_shape.compute_shape）。"""
+    try:
+        from app import flow_shape as FS
+        return FS.compute_shape(series, session=session)
+    except Exception:
+        return {}
+
+
+def _fmt_flow_shape(s):
+    """分时资金路径渲染成一行中文（委托 app.flow_shape.format_shape）。"""
+    try:
+        from app import flow_shape as FS
+        return FS.format_shape(s)
+    except Exception:
+        return ""
+
+
 def _local_flow_daily(code, days=6):
     """本地资金流逐日序列（fund_flow_intraday，东财源）：每个交易日首/末快照 main_net。
 
@@ -287,7 +329,8 @@ def _local_flow_daily(code, days=6):
     盘中累计到该时刻，非全天口径。
 
     末日快照优先取五档完整者：收盘后东财会追加残缺快照（大单/中单/小单 N/A，
-    主力值失真/偶翻符号），不能用它判断当日主力方向与连续性。"""
+    主力值失真/偶翻符号），不能用它判断当日主力方向与连续性。
+    仅统计东财口径（eastmoney/miaoxiang），腾讯分笔重算/新浪实时（口径≠东财）不参与逐日连续性。"""
     try:
         import duckdb
         con = duckdb.connect(str(_ROOT / "data" / "fund_flow_intraday.duckdb"), read_only=True)
@@ -303,6 +346,7 @@ def _local_flow_daily(code, days=6):
                 "arg_max(change_pct, ts) AS chg "
                 "FROM fund_flow_intraday "
                 "WHERE code = ? AND CAST(ts AS DATE) >= ? "
+                "AND COALESCE(source, 'eastmoney') IN ('eastmoney', 'miaoxiang') "
                 "GROUP BY 1 ORDER BY 1",
                 [code, date.today() - timedelta(days=days * 2 + 4)],
             ).fetchall()
@@ -577,8 +621,8 @@ def _fetch_etf_share_weekly(mx, code, name):
 def _classify_intent(stage, box, flow, chg):
     """个股方向归类（概率化）：偏多 / 偏空 / 中性 / 无法判断。
 
-    资金流背离 + 连续性为主信号，阶段仅作位置/背景；不把技术阶段包装成确定主力意图。
-    返回 (direction, reason)。
+    资金流背离 + 分时资金路径 + 连续性为主信号，阶段仅作位置/背景；
+    不把技术阶段包装成确定主力意图。返回 (direction, reason)。
     """
     if stage is None or not stage.stage or stage.stage == "数据不足":
         return "无法判断", "缺阶段/K线数据"
@@ -605,13 +649,23 @@ def _classify_intent(stage, box, flow, chg):
         if today_main > 0 > chg:
             return "偏多", "价跌主力流入背离"
 
-    # ② 资金连续性 + 位置（连流入/流出为主信号）
+    # ② 分时资金路径（仅覆盖到尾盘时用）：冲高派发 / 尾盘由负转正回流
+    #    规则在 app.flow_shape.classify_shape_signal（供多 skill 复用）。
+    try:
+        from app import flow_shape as FS
+        shape_sig = FS.classify_shape_signal(flow.get("shape"), today_main)
+    except Exception:
+        shape_sig = None
+    if shape_sig is not None:
+        return shape_sig
+
+    # ③ 资金连续性 + 位置（连流入/流出为主信号）
     if is_high and out_flow:
         return "偏空", f"高位({pos:.0f}%)+主力连{consec}日流出"
     if is_low and in_flow:
         return "偏多", f"低位({pos:.0f}%)+主力连{consec}日流入"
 
-    # ③ 阶段背景（修正映射：技术超买是动量非顶部）
+    # ④ 阶段背景（修正映射：技术超买是动量非顶部）
     if st == "派发期":
         return "偏空", "派发期"
     if st == "赶顶期":
@@ -736,6 +790,10 @@ def _print_block(it, board, is_etf, price, chg, snap_src, klines, ts, box, stage
         if pers_txt:
             print(f"  资金持续性: {pers_txt}")
         print(f"  方向:{intent}")
+    # 分时资金路径（当日 1 分钟累计资金流）：时段分布 / 峰值回吐 / 尾盘 / 翻向 / 五档结构
+    shape_txt = _fmt_flow_shape(flow.get("shape"))
+    if shape_txt:
+        print(f"  分时资金路径: {shape_txt}")
     # 分时量价（5 分钟 K 线）：放量滞涨 / 放量止跌 / 量价配合，判当日派发与承接
     if vol_info and vol_info.get("ok"):
         vp = vol_info.get("vol_price") or ""
@@ -864,7 +922,7 @@ def main(argv=None):
                     sub, sub_src, sub_date = wk[0], "妙想周级", wk[1]
             main_src, main_ts = "妙想", None
             if local_main is not None:
-                main_net, main_src, main_ts = local_main, "本地", local_flow.get("ts")
+                main_net, main_src, main_ts = local_main, _local_flow_source_tag(local_flow.get("source")), local_flow.get("ts")
             flow = {"today_main": main_net, "net_subscribe": sub, "sub_src": sub_src, "sub_date": sub_date,
                     "cum5": None, "consec": 0, "consec_sign": 0, "main_src": main_src, "main_ts": main_ts}
             main_inflow_1d = main_net / 1e8 if main_net is not None else None
@@ -874,7 +932,7 @@ def main(argv=None):
             today_main, cum5, consec, sign = _flow_summary(flow_rows)
             main_src, main_ts = "妙想", None
             if local_main is not None:
-                today_main, main_src, main_ts = local_main, "本地", local_flow.get("ts")
+                today_main, main_src, main_ts = local_main, _local_flow_source_tag(local_flow.get("source")), local_flow.get("ts")
             flow = {"today_main": today_main, "cum5": cum5, "consec": consec, "consec_sign": sign,
                     "main_src": main_src, "main_ts": main_ts}
             main_inflow_1d = today_main / 1e8 if today_main is not None else None
@@ -882,6 +940,11 @@ def main(argv=None):
 
         # 资金持续性 + 日内转向（本地逐日/逐笔序列，个股与 ETF 通用）
         flow["persistence"] = _flow_persistence(_local_flow_daily(code))
+        # 分时资金路径（当日 1 分钟累计序列：时段分布/峰值回吐/尾盘/翻向/五档结构）
+        try:
+            flow["shape"] = _intraday_flow_shape(_local_flow_series(code))
+        except Exception:
+            flow["shape"] = {}
 
         # 阶段定位（含资金轴）
         if klines and ts:

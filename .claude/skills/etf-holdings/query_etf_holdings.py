@@ -154,10 +154,10 @@ def main() -> int:
         f"{_pad('主力', 7, True)}{_pad('超大', 7, True)}{_pad('大', 7, True)}"
         f"{_pad('中', 7, True)}{_pad('小', 7, True)}  "
         f"{_pad('净申赎', 9, True)}{_pad('连续', 6, True)}  "
-        f"{_pad(f'{trend_days}日主力', 9, True)}  {_pad('资金流日', 9)}"
+        f"{_pad(f'{trend_days}日主力', 9, True)}  {_pad('资金流日', 9)}  {_pad('今日分时路径', 26)}"
     )
     print(hdr)
-    print("  " + "-" * 114)
+    print("  " + "-" * 140)
 
     def _yi(v):
         return f"{v / 1e8:+.2f}" if v is not None else "  --"
@@ -206,14 +206,15 @@ def main() -> int:
             f"{_pad(prem_s, 8, True)}{_pad(val_s, 7, True)}  "
             f"{cells}  "
             f"{_pad(share_s, 9, True)}{_pad(streak_s, 6, True)}  "
-            f"{_pad(nday_s, 9, True)}  {_pad(flow_date, 9)}"
+            f"{_pad(nday_s, 9, True)}  {_pad(flow_date, 9)}  {_pad(_ep._flow_path_tag(code), 26)}"
         )
 
-    print("  " + "-" * 114)
+    print("  " + "-" * 140)
     print("  折溢价=本地收盘价 vs 同花顺官方单位净值（同日精确；* = 收盘日≠净值日，滞后参考）")
     print("  估值=跟踪指数「3年市盈率」历史分位（0~100，越低越便宜；-- = 指数未识别或未配 MX_APIKEY）")
     print("  五档/近N日主力=妙想五档净流入（亿元，+流入/-流出，主力=超大+大）；日为资金流所属交易日")
     print("  净申赎=本地交易所官方份额差（亿份，+申购/-赎回，最近一个交易日）；连续=自最新起连续同向天数（申/赎N）")
+    print("  今日分时路径=本地 1 分钟资金流（尾盘净变化/峰回吐/谷回补/翻向；带「不完整」= 当日分钟档未覆盖到尾盘，仅参考）")
     if mx is None:
         print("  ⚠️ 未配置 MX_APIKEY：估值分位/五档资金流/趋势未查，仅显示折溢价与申赎")
     return 0

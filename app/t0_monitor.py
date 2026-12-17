@@ -139,7 +139,8 @@ class PositionSignal:
                  suggested_price: float = 0.0,
                  suggested_low: float = 0.0, suggested_high: float = 0.0,
                  regime: str = "", vol_stagflation: str = "", vol_stagflation_count: int = 0,
-                 vol_absorption: str = "", vol_absorption_count: int = 0):
+                 vol_absorption: str = "", vol_absorption_count: int = 0,
+                 flow_path: str = ""):
         self.code = code
         self.name = name
         self.action = action
@@ -155,6 +156,7 @@ class PositionSignal:
         self.vol_stagflation_count = vol_stagflation_count  # 今日放量滞涨 bar 数
         self.vol_absorption = vol_absorption            # 分时放量止跌汇总标签
         self.vol_absorption_count = vol_absorption_count  # 今日放量止跌 bar 数
+        self.flow_path = flow_path              # 分时资金路径方向标签（偏空·冲高派发 等，可空）
         self.timestamp = time.time()
 
     def is_valid(self, max_age: float = 900) -> bool:
@@ -655,6 +657,34 @@ def evaluate_position_signal(item: WatchItem, quote: Quote,
             else:
                 reasons.append("分时放量止跌：下方承接、抛压被消化，暂缓减仓观察")
 
+    # 分时资金路径软提示（本地 1 分钟资金流；仅追加 reasons，不改 stage/action/confidence）
+    flow_path = ""
+    try:
+        from app import flow_shape as FS
+        _series = FS.read_series(item.code)
+        if _series:
+            _shape = FS.compute_shape(_series, session=FS.guess_session(_series[-1]["ts"]))
+            _sig = FS.classify_shape_signal(_shape, getattr(quote, "main_net_inflow", None))
+            if _sig:
+                flow_path = f"{_sig[0]}·{_sig[1]}"
+                _detail = _sig[1]
+                if action == PositionSignal.ACTION_ADD:
+                    if _sig[0] == "偏空":
+                        reasons.append(f"分时资金路径偏空：{_detail}，暂缓加仓/等资金转正")
+                    elif _sig[0] == "偏多":
+                        reasons.append(f"分时资金路径偏多：{_detail}，加仓确认度提升")
+                    else:
+                        reasons.append(f"分时资金路径：{_detail}")
+                else:
+                    if _sig[0] == "偏多":
+                        reasons.append(f"分时资金路径偏多：{_detail}，减仓可等反抽")
+                    elif _sig[0] == "偏空":
+                        reasons.append(f"分时资金路径偏空：{_detail}，减仓更坚决")
+                    else:
+                        reasons.append(f"分时资金路径：{_detail}")
+    except Exception:
+        pass
+
     # 建议挂单区间：加仓=支撑上方低吸、减仓=压力下方高抛（复用日K支撑压力位）
     suggested = suggested_position_price(daily_klines, price, action)
     suggested_low, suggested_high = suggested_position_range(daily_klines, price, action)
@@ -667,6 +697,7 @@ def evaluate_position_signal(item: WatchItem, quote: Quote,
         regime=gate["regime"],
         vol_stagflation=vol_stagflation, vol_stagflation_count=vol_stagflation_count,
         vol_absorption=vol_absorption, vol_absorption_count=vol_absorption_count,
+        flow_path=flow_path,
     )
 
 
@@ -886,6 +917,7 @@ class T0MonitorThread(threading.Thread):
             pos_signals = self._scan_position_signals()
             if pos_signals:
                 self._handle_position_signals(pos_signals)
+            self._record_flow_path_alerts()
 
         # 日内顶部/底部雷达（指数 + 高β持仓，节流扫描）
         if self._top_enabled:
@@ -1099,6 +1131,17 @@ class T0MonitorThread(threading.Thread):
         self._write_top_snapshot(context)
         self._write_bottom_snapshot()
 
+    def _flow_confirm(self, code: str, side: str) -> str:
+        """分时资金流确认标签（顶部/底部），无数据返回 ""。"""
+        try:
+            from app import flow_shape as FS
+            shape = FS.read_shape_for(code, session="intraday")
+            if not shape:
+                return ""
+            return FS.confirmation_tag(shape, side)
+        except Exception:
+            return ""
+
     def _print_top_alerts(self, alerts: List[TopState],
                           context: Optional[List[TopContextWarning]] = None):
         """控制台醒目横幅：红底/黄框 + 逐标的触发链路 + 上游传导。"""
@@ -1122,6 +1165,9 @@ class T0MonitorThread(threading.Thread):
             gap = f"  开盘缺口{st.gap_pct:+.2f}%" if st.gap_pct is not None else ""
             print(f"     现价 {st.price:.3f} | 日内高点 {st.day_high:.3f}@{st.high_time}"
                   f" | 距高 {st.retrace_pct:+.2f}%{gap}")
+            _fc = self._flow_confirm(st.code, "top")
+            if _fc:
+                print(f"     {Color.DIM}资金确认: {_fc}{Color.RESET}")
             chain = [
                 f"{hit.level} {hit.time}@{hit.price:.3f}"
                 for hit in (st.l1, st.l2, st.l3) if hit
@@ -1228,6 +1274,7 @@ class T0MonitorThread(threading.Thread):
                         "event_ts": round(time.time(), 3),
                         "date": now.strftime("%Y-%m-%d"),
                         "event_time": now.strftime("%H:%M:%S"),
+                        "flow_confirm": self._flow_confirm(st.code, "top"),
                     })
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             for st in alerts:
@@ -1281,6 +1328,9 @@ class T0MonitorThread(threading.Thread):
                   f"{color}{BOTTOM_LABEL.get(st.level, st.level)}{Color.RESET}")
             print(f"     现价 {st.price:.3f} | 日内低点 {st.day_low:.3f}@{st.low_time}"
                   f" | 反弹 {st.rebound_pct:+.2f}%")
+            _fc = self._flow_confirm(st.code, "bottom")
+            if _fc:
+                print(f"     {Color.DIM}资金确认: {_fc}{Color.RESET}")
             chain = [
                 f"{hit.level} {hit.time}@{hit.price:.3f}"
                 for hit in (st.b1, st.b2, st.b3) if hit
@@ -1369,6 +1419,7 @@ class T0MonitorThread(threading.Thread):
                         "event_ts": round(time.time(), 3),
                         "date": now.strftime("%Y-%m-%d"),
                         "event_time": now.strftime("%H:%M:%S"),
+                        "flow_confirm": self._flow_confirm(st.code, "bottom"),
                     })
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             for st in alerts:
@@ -1731,6 +1782,27 @@ class T0MonitorThread(threading.Thread):
         # 5 分钟 K 线 → 分时量价软提示（放量滞涨/止跌）；复用做T缓存的 K 线，不额外拉取
         min_klines = self._get_t0_klines(item)
         return evaluate_position_signal(item, quote, klines, min_klines)
+
+    def _record_flow_path_alerts(self):
+        """分时资金形态提醒（冲高派发/翻正回流）落 intraday_alerts.jsonl（与加减仓同节流）。"""
+        now = time.time()
+        if now - getattr(self, "_flow_path_last_ts", 0) < self._position_interval:
+            return
+        self._flow_path_last_ts = now
+        items = [(i.code, i.name) for i in self._watch_items
+                 if getattr(i, "market", "") not in ("HK", "BJ")]
+        if not items:
+            return
+        quote_map = {}
+        for code, _name in items:
+            q = self._data_pool.get_quote(code)
+            if q is not None:
+                quote_map[code] = q
+        try:
+            from app.alert_journal import record_flow_path_alerts
+            record_flow_path_alerts(items, quote_map=quote_map, dedup_sec=1800)
+        except Exception as e:
+            log.debug(f"写分时资金形态日志失败: {e}")
 
     def _scan_position_signals(self) -> list[PositionSignal]:
         """扫描持仓的加减仓信号（只对持仓，节流扫描）"""

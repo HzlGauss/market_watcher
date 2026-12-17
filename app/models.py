@@ -82,12 +82,21 @@ class FundFlowDetail:
     medium_pct: Optional[float] = None
     small_net: Optional[float] = None
     small_pct: Optional[float] = None
-    source: str = "eastmoney"  # 数据来源：eastmoney(东财) / miaoxiang(妙想)，两渠道主力划分口径可能不同
+    # 数据来源：
+    #   eastmoney    东财 fflow（L2 逐笔口径，主力=超大+大）
+    #   miaoxiang    妙想（东财口径实时兜底）
+    #   tencent_tick 腾讯分笔重算（当日 3 秒快照按金额分档，口径≈新浪、≠东财）
+    #   sina_rt      新浪实时五档快照（3 秒快照法，口径≠东财）
+    source: str = "eastmoney"
 
     @property
     def source_label(self) -> str:
-        """数据来源中文标签（显示/落库时标注，混用两渠道数据时需注意口径）"""
-        return "妙想" if self.source == "miaoxiang" else "东财"
+        """数据来源中文标签（显示/落库时标注，混用不同渠道数据时需注意口径）"""
+        return {
+            "miaoxiang": "妙想",
+            "sina_rt": "新浪实时",
+            "tencent_tick": "腾讯分笔",
+        }.get(self.source, "东财")
 
     @property
     def is_valid(self) -> bool:

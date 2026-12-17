@@ -369,12 +369,14 @@ def _local_flow_last(code: str, day: str | None = None) -> dict | None:
         try:
             sql = ("SELECT main_net, ts, source FROM fund_flow_intraday "
                    "WHERE code = ? AND CAST(ts AS DATE) = CAST(? AS DATE) "
-                   "ORDER BY ts DESC LIMIT 1")
+                   "ORDER BY (COALESCE(source, 'eastmoney') IN ('eastmoney', 'miaoxiang')) DESC, "
+                   "ts DESC LIMIT 1")
             params: list = [str(code).strip(), day]
             if not day:
                 sql = ("SELECT main_net, ts, source FROM fund_flow_intraday "
                        "WHERE code = ? AND CAST(ts AS DATE) < CURRENT_DATE "
-                       "ORDER BY ts DESC LIMIT 1")
+                       "ORDER BY (COALESCE(source, 'eastmoney') IN ('eastmoney', 'miaoxiang')) DESC, "
+                       "ts DESC LIMIT 1")
                 params = [str(code).strip()]
             row = con.execute(sql, params).fetchone()
             if not row and day:
@@ -382,7 +384,8 @@ def _local_flow_last(code: str, day: str | None = None) -> dict | None:
                 row = con.execute(
                     "SELECT main_net, ts, source FROM fund_flow_intraday "
                     "WHERE code = ? AND CAST(ts AS DATE) < CURRENT_DATE "
-                    "ORDER BY ts DESC LIMIT 1",
+                    "ORDER BY (COALESCE(source, 'eastmoney') IN ('eastmoney', 'miaoxiang')) DESC, "
+                    "ts DESC LIMIT 1",
                     [str(code).strip()],
                 ).fetchone()
         finally:

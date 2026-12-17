@@ -222,6 +222,21 @@ def _parse_args(argv: list[str]) -> tuple[list[tuple[str, str, str, bool]], int,
 
 # ───────────────────────── 数据采集：一次拉取、两侧共用 ─────────────────────────
 
+def _flow_tags(code: str) -> tuple[str, str]:
+    """分时资金流确认标签（顶部/底部），无数据返回 ('','')。
+
+    本地 1 分钟资金流（指数自动用代理 ETF）；信号本身不变，只给可信度加注。
+    """
+    try:
+        from app import flow_shape as FS
+        shape = FS.read_shape_for(code, session="intraday")
+        if not shape:
+            return "", ""
+        return FS.confirmation_tag(shape, "top"), FS.confirmation_tag(shape, "bottom")
+    except Exception:
+        return "", ""
+
+
 def _evaluate_targets(targets: list[tuple[str, str, str, bool]]) -> tuple[list[dict], dict[str, list], list[tuple[str, str]]]:
     """对每个标的只拉一次 5min K，同时算顶部与底部状态。
 
@@ -240,12 +255,19 @@ def _evaluate_targets(targets: list[tuple[str, str, str, bool]]) -> tuple[list[d
         if not bars:
             missing.append((code, name))
             continue
+        top_state = evaluate_top_state(code, name, bars, applicable=applicable)
+        bottom_state = evaluate_bottom_state(code, name, bars, applicable=applicable)
+        flow_top, flow_bottom = ("", "")
+        if (top_state and top_state.level) or (bottom_state and bottom_state.level):
+            flow_top, flow_bottom = _flow_tags(code)
         rows.append({
             "code": code,
             "name": name,
             "applicable": applicable,
-            "top": evaluate_top_state(code, name, bars, applicable=applicable),
-            "bottom": evaluate_bottom_state(code, name, bars, applicable=applicable),
+            "top": top_state,
+            "bottom": bottom_state,
+            "flow_top": flow_top,
+            "flow_bottom": flow_bottom,
         })
     return rows, cache, missing
 
@@ -303,15 +325,17 @@ def _phase(t, b) -> str:
 # ───────────────────────────── 输出：顶部 ─────────────────────────────
 
 def _print_top_section(rows: list[dict]) -> None:
-    states = [r["top"] for r in rows if r.get("top")]
-    if not states:
+    rows_with = [r for r in rows if r.get("top")]
+    if not rows_with:
         print("  无数据。")
         return
-    states.sort(key=lambda s: (-TOP_RANK.get(s.level, 0), s.retrace_pct))
+    rows_with.sort(key=lambda r: (-TOP_RANK.get(r["top"].level, 0), r["top"].retrace_pct))
     print("  " + _pad("标的", 32) + _pad("层级", 26)
-          + _pad("现价", 10) + _pad("日内高点", 20) + _pad("距高", 9) + "触发链路")
-    print("  " + "-" * 100)
-    for st in states:
+          + _pad("现价", 10) + _pad("日内高点", 20) + _pad("距高", 9)
+          + _pad("资金确认", 26) + "触发链路")
+    print("  " + "-" * 126)
+    for r in rows_with:
+        st = r["top"]
         color = COLOR.get(st.level, "")
         level = LEVEL_LABEL.get(st.level, "无信号") if st.level else "无信号"
         if not st.applicable and st.level:
@@ -321,7 +345,8 @@ def _print_top_section(rows: list[dict]) -> None:
         print("  " + _pad(f"{st.name}({st.code})", 32)
               + color + _pad(level, 26) + COLOR['reset']
               + _pad(f"{st.price:.3f}", 10) + _pad(high, 20)
-              + _pad(f"{st.retrace_pct:+.2f}%", 9) + chain)
+              + _pad(f"{st.retrace_pct:+.2f}%", 9)
+              + _pad(r.get("flow_top") or "--", 26) + chain)
 
 
 def _print_environment(states) -> None:
@@ -354,16 +379,20 @@ def _print_context(rows: list[dict], cache: dict[str, list]) -> None:
 
 
 def _print_top_details(rows: list[dict]) -> None:
-    alerts = [r["top"] for r in rows if r.get("top") and r["top"].level and r["top"].applicable]
+    alerts = [r for r in rows if r.get("top") and r["top"].level and r["top"].applicable]
     if not alerts:
         print(f"\n  {COLOR['dim']}今日暂无有效顶部信号（或仅权重指数触发、已标注仅参照）。"
               f"{COLOR['reset']}")
         return
     print(f"\n  {COLOR['bold']}顶部触发详情{COLOR['reset']}")
-    for st in alerts:
+    for row in alerts:
+        st = row["top"]
         print(f"  · {st.name}({st.code})  {COLOR.get(st.level, '')}{st.level_label}{COLOR['reset']}")
         for r in st.reasons:
             print(f"      {COLOR['dim']}- {r}{COLOR['reset']}")
+        fc = row.get("flow_top")
+        if fc:
+            print(f"      {COLOR['dim']}- 资金确认: {fc}{COLOR['reset']}")
     print(f"\n  {COLOR['dim']}L1=预警(勿追高) / L2=确认(高β持仓考虑减仓) / "
           f"L3=加速(优先降仓)。仅对高β有效，权重/红利不适用。{COLOR['reset']}")
 
@@ -371,16 +400,17 @@ def _print_top_details(rows: list[dict]) -> None:
 # ───────────────────────────── 输出：底部 ─────────────────────────────
 
 def _print_bottom_section(rows: list[dict]) -> None:
-    states = [r["bottom"] for r in rows if r.get("bottom")]
-    if not states:
+    rows_with = [r for r in rows if r.get("bottom")]
+    if not rows_with:
         print("  无数据。")
         return
-    states.sort(key=lambda s: (-BOTTOM_RANK.get(s.level, 0), -(s.upside_pct or 0)))
+    rows_with.sort(key=lambda r: (-BOTTOM_RANK.get(r["bottom"].level, 0), -(r["bottom"].upside_pct or 0)))
     print("  " + _pad("标的", 32) + _pad("层级", 26) + _pad("现价", 10)
           + _pad("日内低点", 20) + _pad("反弹", 9) + _pad("向上空间", 11)
-          + _pad("盈亏比", 9) + "触发链路")
-    print("  " + "-" * 108)
-    for st in states:
+          + _pad("盈亏比", 9) + _pad("资金确认", 26) + "触发链路")
+    print("  " + "-" * 134)
+    for r in rows_with:
+        st = r["bottom"]
         color = COLOR.get(st.level, "")
         level = BOTTOM_LABEL.get(st.level, "无信号") if st.level else "无信号"
         if not st.applicable and st.level:
@@ -397,20 +427,24 @@ def _print_bottom_section(rows: list[dict]) -> None:
               + color + _pad(level, 26) + COLOR["reset"]
               + _pad(f"{st.price:.3f}", 10) + _pad(low, 20)
               + _pad(f"{st.rebound_pct:+.2f}%", 9) + _pad(up, 11)
-              + _pad(rr, 9) + chain)
+              + _pad(rr, 9) + _pad(r.get("flow_bottom") or "--", 26) + chain)
 
 
 def _print_bottom_details(rows: list[dict]) -> None:
-    alerts = [r["bottom"] for r in rows if r.get("bottom") and r["bottom"].level and r["bottom"].applicable]
+    alerts = [r for r in rows if r.get("bottom") and r["bottom"].level and r["bottom"].applicable]
     if not alerts:
         print(f"\n  {COLOR['dim']}今日暂无底部信号。{COLOR['reset']}")
         return
     print(f"\n  {COLOR['bold']}底部触发详情{COLOR['reset']}")
-    for st in alerts:
+    for row in alerts:
+        st = row["bottom"]
         print(f"  · {st.name}({st.code})  {COLOR.get(st.level, '')}"
               f"{BOTTOM_LABEL.get(st.level)}{COLOR['reset']}")
         for r in st.reasons:
             print(f"      {COLOR['dim']}- {r}{COLOR['reset']}")
+        fc = row.get("flow_bottom")
+        if fc:
+            print(f"      {COLOR['dim']}- 资金确认: {fc}{COLOR['reset']}")
         if st.upside_pct is not None:
             stop = f"，止损空间 {st.downside_pct:.2f}%" if st.downside_pct else ""
             rr = f"，盈亏比 {st.rr:.1f}x" if st.rr else ""
@@ -442,8 +476,9 @@ def _print_combined(rows: list[dict], cache: dict[str, list]) -> None:
     rows_sorted = sorted(rows, key=lambda r: (-int(_has_sig(r)), -_strength(r), r["name"]))
 
     print("  " + _pad("标的", 30) + _pad("阶段", 16) + _pad("现价", 10)
-          + _pad("日内低→高", 22) + _pad("反弹/距高", 15) + _pad("空间/盈亏比", 13) + "较昨收")
-    print("  " + "-" * 110)
+          + _pad("日内低→高", 22) + _pad("反弹/距高", 15) + _pad("空间/盈亏比", 13)
+          + _pad("较昨收", 10) + _pad("资金确认", 26))
+    print("  " + "-" * 142)
     for r in rows_sorted:
         t, b = r.get("top"), r.get("bottom")
         ref = t or b
@@ -477,10 +512,16 @@ def _print_combined(rows: list[dict], cache: dict[str, list]) -> None:
         chg = "--"
         if ref.prev_close:
             chg = f"{(ref.price / ref.prev_close - 1) * 100:+.2f}%"
+        flow_tag = ""
+        if t and t.level:
+            flow_tag = r.get("flow_top") or ""
+        elif b and b.level:
+            flow_tag = r.get("flow_bottom") or ""
         print("  " + _pad(f"{r['name']}({r['code']})", 30)
               + color + _pad(phase, 16) + COLOR["reset"]
               + _pad(price, 10) + _pad(rng, 22)
-              + _pad(move, 15) + _pad(space, 13) + chg)
+              + _pad(move, 15) + _pad(space, 13) + _pad(chg, 10)
+              + _pad(flow_tag or "--", 26))
 
     # 综合时间线（把顶/底命中点按时间串成一条）
     timed = [(r, _timeline(r.get("top"), r.get("bottom"))) for r in rows_sorted]

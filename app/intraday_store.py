@@ -1,18 +1,19 @@
 """
 日内资金流时序落库（duckdb）
 
-盯盘时 BackgroundDataCache 每 ~900s 拉取一次资金流（东财主源 + 妙想兜底）：
+盯盘时 BackgroundDataCache 按「当日粘性主源」（app.flow_source_router）刷新资金流：
 - 东财可用时拉**当日 1 分钟全量序列**，用 write_series 按分钟去重写入（一次成功即补齐全天）；
-- 东财被封禁时只拿到单点（妙想），用 write_snapshot 追加一条。
-两种写法共用同一张表，保留当日日内时序，供 fund-flow / 复盘等 skill 复用；
-并每天清理一次过期数据。
+- 东财连续失败降级后改用新浪实时五档，用 write_snapshot 追加单点（source=sina_rt）；
+- 盘后/按需回补可用腾讯分笔重算写整段分钟序列（source=tencent_tick）。
+所有来源共用同一张表、按 source 分行落库；读取端用 pick_day_source 只取单一来源避免混口径。
+每天清理一次过期数据。
 
 依赖 duckdb（仅 miniconda python3.13 有），系统 python3 无 duckdb 时静默降级为 no-op。
 """
 
 from __future__ import annotations
 import threading
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -20,6 +21,74 @@ from app.utils import log
 
 _DB_PATH = Path(__file__).resolve().parent.parent / "data" / "fund_flow_intraday.duckdb"
 _PRUNE_DAYS = 7
+
+# 多源共存时的来源优先级（去重分钟数并列时）：东财逐笔 > 妙想(东财口径) > 腾讯分笔重算 > 新浪实时
+_SOURCE_PRIORITY = ("eastmoney", "miaoxiang", "tencent_tick", "sina_rt")
+# 同属东财逐笔口径的来源家族（可与东财序列合并/对比；tencent_tick / sina_rt 是 3 秒快照法，不可混算）
+EASTMONEY_FAMILY = ("eastmoney", "miaoxiang")
+
+
+def source_rank(src: Optional[str]) -> int:
+    """来源优先级序号（越小越优先；未知来源排最后）。"""
+    s = (src or "eastmoney").strip().lower()
+    try:
+        return _SOURCE_PRIORITY.index(s)
+    except ValueError:
+        return len(_SOURCE_PRIORITY)
+
+
+def pick_day_source(code: str, day=None, db_path=None,
+                    complete_only: bool = True,
+                    preferred_source: Optional[str] = None) -> Optional[str]:
+    """选某 code 某日「单一来源」（避免同一天多口径序列混算）。
+
+    规则：
+      1. 若给定 preferred_source（当日主源降级后的序列主源，如 tencent_tick）且有完整行
+         → 直接用它（粘性主源：当日锁定一个来源，不随分钟数变化翻来翻去）；
+      2. 否则按去重分钟数最多 → 最后时间更晚 → 来源优先级（eastmoney > miaoxiang >
+         tencent_tick > sina_rt）。
+    默认只统计五档完整的行（与 flow_shape.read_series 同口径）。
+    无 duckdb / 无数据 / 查询失败返回 None。
+    """
+    day = day or date.today()
+    path = Path(db_path) if db_path else _DB_PATH
+    if not path.exists():
+        return None
+    try:
+        import duckdb
+        con = duckdb.connect(str(path), read_only=True)
+        try:
+            cols = {r[0] for r in con.execute("DESCRIBE fund_flow_intraday").fetchall()}
+            src_expr = "COALESCE(source, 'eastmoney')" if "source" in cols else "'eastmoney'"
+            complete = (" AND large_net IS NOT NULL AND medium_net IS NOT NULL "
+                        "AND small_net IS NOT NULL") if complete_only else ""
+            rows = con.execute(
+                f"SELECT {src_expr} AS src, "
+                "COUNT(DISTINCT date_trunc('minute', ts)) AS n, MAX(ts) AS t1 "
+                "FROM fund_flow_intraday "
+                f"WHERE code = ? AND CAST(ts AS DATE) = ? AND main_net IS NOT NULL{complete} "
+                "GROUP BY 1",
+                [str(code).strip(), day],
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return None
+    if not rows:
+        return None
+
+    if preferred_source:
+        pref = str(preferred_source).strip().lower()
+        for r in rows:
+            if (r[0] or "eastmoney").strip().lower() == pref:
+                return r[0]
+
+    def _key(r):
+        ts = r[2]
+        t_val = ts.timestamp() if hasattr(ts, "timestamp") else 0.0
+        return (-int(r[1] or 0), -t_val, source_rank(r[0]))
+
+    return min(rows, key=_key)[0]
 
 _lock = threading.Lock()
 _last_prune_day = ""

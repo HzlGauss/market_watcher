@@ -265,6 +265,50 @@ _SIGNAL_DIR_GROUP = ("信号方向", lambda r: "买入" if r.get("signal_type") 
 _TIME_GROUP = ("触发时段", _time_bucket, ["早盘", "盘中", "午后", "尾盘"])
 
 
+def _flow_sig_bucket(r: dict) -> str:
+    v = r.get("flow_sig")
+    if v:
+        return v
+    return "无数据" if r.get("flow_n") is None else "无信号"
+
+
+def _flow_giveback_bucket(r: dict) -> str:
+    v = r.get("flow_giveback")
+    if v is None:
+        return "—"
+    if v >= 0.6:
+        return "≥60%"
+    if v >= 0.3:
+        return "30-59%"
+    return "<30%"
+
+
+def _flow_tail_bucket(r: dict) -> str:
+    v = r.get("flow_tail_ratio")
+    if v is None:
+        return "—"
+    if v >= 0.2:
+        return "强流入≥0.2"
+    if v > 0:
+        return "流入0~0.2"
+    if v > -0.2:
+        return "流出-0.2~0"
+    return "强流出<-0.2"
+
+
+def _flow_groups():
+    """分时资金路径分桶（事件时点切片的局部资金流形态，仅观察验证，不据此调权重）。"""
+    return [
+        ("分时路径信号", _flow_sig_bucket,
+         ["偏空·冲高派发", "偏多·翻正回流", "中性·尾盘回流", "无信号", "无数据"]),
+        ("峰值回吐", _flow_giveback_bucket, ["≥60%", "30-59%", "<30%", "—"]),
+        ("近30分资金强度", _flow_tail_bucket,
+         ["强流入≥0.2", "流入0~0.2", "流出-0.2~0", "强流出<-0.2", "—"]),
+        ("五档结构", lambda r: r.get("flow_super_tag") or "—",
+         ["超大单买·大单卖", "超大单卖·大单买", "—"]),
+    ]
+
+
 def _t0_groups():
     return [
         ("多重共振", lambda r: _res_bucket(r.get("resonance_count")),
@@ -284,7 +328,7 @@ def _t0_groups():
          (lambda ax: (lambda r: "确认" if (r.get("resonance_axes") or {}).get(ax) else "未确认"))(ax),
          ["确认", "未确认"])
         for ax, label in AXIS_LABELS.items()
-    ]
+    ] + _flow_groups()
 
 
 def _top_groups():
@@ -296,7 +340,7 @@ def _top_groups():
          ["≥1%回撤", "0.5-1%", "<0.5%", "无回撤"]),
         ("缩量", lambda r: _bool_bucket(r.get("vol_shrink")), ["是", "否"]),
         _TIME_GROUP,
-    ]
+    ] + _flow_groups()
 
 
 def _bottom_groups():
@@ -310,13 +354,13 @@ def _bottom_groups():
         ("盈亏比 RR", lambda r: _rr_bucket(r.get("rr")), ["<1", "1-2", "2-4", "4+"]),
         ("缩量", lambda r: _bool_bucket(r.get("vol_shrink")), ["是", "否"]),
         _TIME_GROUP,
-    ]
+    ] + _flow_groups()
 
 
 def _alert_groups():
     return [
         ("提醒类别", lambda r: r.get("category") or "—",
-         ["资金流转向", "峰谷折返", "量价背离", "加减仓"]),
+         ["资金流转向", "峰谷折返", "量价背离", "加减仓", "分时资金形态"]),
         ("方向", lambda r: {"bull": "看多", "bear": "看空"}.get(r.get("direction") or "", "—"),
          ["看多", "看空"]),
         ("加减仓动作", lambda r: (r.get("extra") or {}).get("action") or "—",
@@ -328,7 +372,7 @@ def _alert_groups():
         ("行情环境", lambda r: (r.get("extra") or {}).get("regime") or "—",
          ["熊市", "震荡", "牛市", "—"]),
         _TIME_GROUP,
-    ]
+    ] + _flow_groups()
 
 
 # --------------------------------------------------------------- 事件源注册
@@ -606,7 +650,71 @@ def _event_expired(ev: dict) -> bool:
     return ev_date < (_dt.date.today() - timedelta(days=_RETENTION_DAYS))
 
 
-def _build_outcome(ev: dict, horizon: int, metrics: Optional[dict]) -> dict:
+def _event_flow_factors(ev: dict, series_cache: Optional[dict] = None) -> dict:
+    """事件时点的分时资金路径因子（本地 1 分钟序列切到事件时刻；只用于分桶观察）。
+
+    指数代码自动用代理 ETF（app.flow_shape.INDEX_FLOW_PROXY）。
+    无本地分钟数据返回 {}。
+    """
+    code = ev.get("code")
+    ts = ev.get("event_ts")
+    if not code or ts is None:
+        return {}
+    try:
+        from app import flow_shape as FS
+        ev_dt = datetime.fromtimestamp(float(ts))
+        proxy = FS.INDEX_FLOW_PROXY.get(code)
+        read_code = proxy or code
+        key = (read_code, ev_dt.date())
+        if series_cache is not None and key in series_cache:
+            series = series_cache[key]
+        else:
+            series = FS.read_series(read_code, ev_dt.date())
+            if not series and proxy:
+                series = FS.read_series(code, ev_dt.date())
+            if series_cache is not None:
+                series_cache[key] = series
+        if not series:
+            return {}
+        cutoff = ev_dt.replace(second=0, microsecond=0)
+        sliced = [p for p in series if p["ts"] <= cutoff]
+        shape = FS.compute_shape(sliced, session="intraday")
+    except Exception:
+        return {}
+    if not shape:
+        return {}
+    peak, trough = shape.get("peak"), shape.get("trough")
+    scale = max(abs(peak or 0), abs(trough or 0), 1.0)
+    last30 = shape.get("last30_delta")
+    tail_ratio = (last30 / scale) if last30 is not None else None
+    sig = FS.classify_shape_signal(shape, shape.get("last_main"))
+    sig_label = ""
+    if sig:
+        d, why = sig
+        if "冲高派发" in why:
+            sig_label = "偏空·冲高派发"
+        elif "翻正" in why:
+            sig_label = "偏多·翻正回流"
+        elif "回流" in why:
+            sig_label = "中性·尾盘回流"
+        else:
+            sig_label = d
+    return {
+        "flow_n": shape.get("n"),
+        "flow_reliable": shape.get("reliable"),
+        "flow_giveback": (round(shape["peak_giveback"], 4)
+                          if shape.get("peak_giveback") is not None else None),
+        "flow_recovery": (round(shape["trough_recovery"], 4)
+                          if shape.get("trough_recovery") is not None else None),
+        "flow_tail_ratio": round(tail_ratio, 4) if tail_ratio is not None else None,
+        "flow_turns": shape.get("turns"),
+        "flow_super_tag": shape.get("super_small_tag") or "",
+        "flow_sig": sig_label,
+    }
+
+
+def _build_outcome(ev: dict, horizon: int, metrics: Optional[dict],
+                   flow_factors: Optional[dict] = None) -> dict:
     """构造一行持久化记录：成功标签或过期标记。"""
     rec = {
         "key": outcome_key(ev, horizon, ev.get("_source", "t0")),
@@ -624,6 +732,7 @@ def _build_outcome(ev: dict, horizon: int, metrics: Optional[dict]) -> dict:
         "price": ev.get("price"),
         # 因子字段一起持久化：事件日志将来若被清理，回测仍可分组
         **{k: ev.get(k) for k in FACTOR_FIELDS if k in ev},
+        **(flow_factors or {}),
         "labeled_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     if metrics is None:
@@ -784,6 +893,7 @@ def compute_labels(src: Source, events: List[dict], stored: Dict[str, dict],
     """补算该来源缺失的收益标签（写入 new_records），返回统计。"""
     stats = {"cached": 0, "computed": 0, "expired": 0,
              "no_bars": 0, "pending": 0}
+    flow_cache: dict = {}
 
     for ev in events:
         code = ev.get("code")
@@ -797,6 +907,7 @@ def compute_labels(src: Source, events: List[dict], stored: Dict[str, dict],
         if code not in bars_cache:
             bars_cache[code] = _load_bars(code, ev.get("name"))
         bars = bars_cache[code]
+        flow_factors = _event_flow_factors(ev, flow_cache)
 
         for h in _ALL_HORIZONS:
             k = outcome_key(ev, h, src.key)
@@ -819,7 +930,7 @@ def compute_labels(src: Source, events: List[dict], stored: Dict[str, dict],
                 else:
                     stats["pending"] += 1
                 continue
-            new_records.append(_build_outcome(ev, h, metrics))
+            new_records.append(_build_outcome(ev, h, metrics, flow_factors))
             stats["computed"] += 1
     return stats
 

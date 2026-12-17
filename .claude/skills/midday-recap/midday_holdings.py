@@ -278,6 +278,10 @@ def _print_block(it, board, is_etf, q, klines, ts, box, stage, flow, pos_sig, t0
     pers_txt = CR._fmt_flow_persistence(pers) if pers else ""
     if pers_txt:
         print(f"  资金持续性: {pers_txt}")
+    # 分时资金路径（上午半日）：峰值回吐 / 低点回补 / 上午分段 / 近30分钟 / 翻向 / 五档结构
+    shape_txt = CR._fmt_flow_shape(flow.get("shape"))
+    if shape_txt:
+        print(f"  分时资金路径(上午): {shape_txt}")
 
     # 下午操作（加减仓 + 做T）
     if pos_sig is not None:
@@ -427,6 +431,11 @@ def main(argv=None):
 
         # 资金持续性 + 日内转向（本地逐日/逐笔序列，个股与 ETF 通用）
         flow["persistence"] = CR._flow_persistence(CR._local_flow_daily(code))
+        # 分时资金路径（上午半日：覆盖到 11:15 之后、≥60 点才算「上午覆盖」）
+        try:
+            flow["shape"] = CR._intraday_flow_shape(CR._local_flow_series(code), session="noon")
+        except Exception:
+            flow["shape"] = {}
 
         # 阶段定位（含资金轴）
         if klines and ts:

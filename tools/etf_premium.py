@@ -437,6 +437,22 @@ def _five_tier_flow(mx, code: str, name: str):
     return series[0] if series else None
 
 
+def _flow_path_tag(code: str, day=None) -> str:
+    """本地当日 1 分钟资金流路径短标签（尾盘/峰值回吐/谷回补/翻向），无数据返回 '--'。
+
+    读 data/fund_flow_intraday.duckdb（盯盘落库或东财回补），无网络依赖。
+    """
+    try:
+        from app import flow_shape as FS
+        series = FS.read_series(code, day)
+        if not series:
+            return "--"
+        shape = FS.compute_shape(series, session=FS.guess_session(series[-1]["ts"]))
+        return FS.format_shape_short(shape) or "--"
+    except Exception:
+        return "--"
+
+
 # ---------------------------------------------------------------- 读取持仓 ETF
 
 def _read_holdings_etfs() -> list[dict]:
@@ -608,9 +624,9 @@ def cmd_holdings() -> int:
     hdr = (f"  {_pad('代码', 7)}{_pad('名称', 18)}{_pad('折溢价', 9, True)}"
            f"{_pad('估值分位', 9, True)}  {_pad('主力', 8, True)}{_pad('超大', 8, True)}"
            f"{_pad('大', 8, True)}{_pad('中', 8, True)}{_pad('小', 8, True)}  "
-           f"{_pad('资金流日', 10)}{_pad('净值日', 10)}")
+           f"{_pad('资金流日', 10)}{_pad('净值日', 10)}  {_pad('今日分时路径', 26)}")
     print(hdr)
-    print("  " + "-" * 104)
+    print("  " + "-" * 130)
 
     def _yi(v):
         return f"{v/1e8:+.2f}" if v is not None else "  --"
@@ -634,14 +650,15 @@ def cmd_holdings() -> int:
         flow_date = fl.get("date") or "  --"
         cells = "".join(_pad(_yi(fl.get(k)), 8, True) for k in ("main", "super", "large", "medium", "small"))
         print(f"  {_pad(code, 7)}{_pad(name[:8], 18)}{_pad(prem_s, 9, True)}{_pad(val_s, 9, True)}  "
-              f"{cells}  {_pad(flow_date, 10)}{_pad(nav_date, 10)}")
+              f"{cells}  {_pad(flow_date, 10)}{_pad(nav_date, 10)}  {_pad(_flow_path_tag(code), 26)}")
 
-    print("  " + "-" * 104)
+    print("  " + "-" * 130)
     print("  折溢价=收盘价 vs 同花顺官方单位净值（同日精确；带 * 表示本地收盘日≠净值日，滞后参考）")
     print("  估值分位=跟踪指数「3年市盈率」历史分位（越低越便宜；— = 指数未识别或无 MX_APIKEY）")
     if any(e["code"] == "589720" for e in etfs):
         print("  注：589720 科创创新药精确指数妙想不识别，估值分位用中证生物医药(930726)近似代参考")
     print("  资金流=妙想五档净流入（单位：亿元，+流入/-流出，主力=超大+大；资金流日=该数据所属交易日，非当日注记）")
+    print("  今日分时路径=本地 1 分钟资金流（尾盘净变化/峰回吐/谷回补/翻向；带「不完整」= 当日分钟档未覆盖到尾盘，仅参考）")
     if any(e["code"] in _VALUATION_DISABLED for e in etfs):
         print("  注：588200/588710 等科创芯片类指数妙想查不到 PE 历史百分位，估值分位显示 —（不用国证芯片近似，避免误判）")
     if mx is None:

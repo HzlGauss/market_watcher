@@ -74,6 +74,8 @@ py .claude/skills/intraday-top/scan_intraday_top.py --backtest 20
 py .claude/skills/intraday-top/scan_intraday_top.py --backtest 20 --bottom
 ```
 
+- **资金确认列**（本地 1 分钟资金流 `app.flow_shape`）：给每个已触发信号打确认标签——顶部看「偏空/冲高派发/峰值回吐+近30分流出」→ ✅确认、⚠️部分、—未确认；底部看「偏多/翻正回流/低点回补+近30分流入」→ ✅/⚠️/—。指数自动用代理 ETF（创业板→159949、中证1000→510500、科创50→588090、上证50→510050），无本地分钟档标「—数据不足」。**只加注可信度，不改变层级/触发条件。**
+
 **默认（不加 `--top/--bottom`）输出三段**：
 
 1. **合并主表**：`阶段` 列把顶/底命中按时间串起来（如 `B1→B2→B3→L1` 表示早盘探底回升后冲高受阻），同一行给出 现价 / 日内低→高 / 反弹/距高 / 向上空间/盈亏比 / 较昨收。非高β（上证50 等）阶段前加 `*`，只作参照。
@@ -93,7 +95,7 @@ py .claude/skills/intraday-top/scan_intraday_top.py --backtest 20 --bottom
 - 微信：Server酱分别推送顶部与底部（标题 `⚡日内顶部 ...` / `🌱日内底部 ...`），需 `SCT_SENDKEY`。
 - **上游传导**：大盘/行业代理 ETF 的 L2/L3 会给相关高β持仓加 `[大盘L3]`/`[行业L2]` 背景标签（只标注、不单独报警，不替代个股自身信号）。
 - 落库：
-  - `state/intraday_top_events.jsonl` / `state/intraday_bottom_events.jsonl` — 每次触发追加一行（层级/价格/低高点/空间/链路）。
+  - `state/intraday_top_events.jsonl` / `state/intraday_bottom_events.jsonl` — 每次触发追加一行（层级/价格/低高点/空间/链路/`flow_confirm` 资金确认标签）。
   - `state/intraday_top_signals.json` / `state/intraday_bottom_signals.json` — 每轮覆盖写当前状态 + 上游传导，供盘中查询。
 
 配置（`watchlist_config.json`）：

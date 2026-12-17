@@ -35,14 +35,15 @@ py .claude/skills/intraday-alerts/query_intraday_alerts.py --days 5 --latest
 | 资金流转向 | 盯盘 `analyzer.analyze` | 主力净流入符号翻转（由流出转流入 / 由流入转流出），需占成交额 ≥ `资金流转向最小占比` |
 | 峰谷折返 | 盯盘 `analyzer.analyze` | 累计仍为正/负，但自日内高点回落 / 低点回流达标（早于符号翻转的转向预警） |
 | 量价背离 | 盯盘 `analyzer.analyze` | 拉升出货（价升主力流出）/ 打压吸筹（价跌主力流入） |
-| 加减仓 | `T0MonitorThread` 持仓扫描、`scan_position.py` | 日K周期阶段的加仓/减仓信号 + 挂单区间 + 置信度 |
+| 加减仓 | `T0MonitorThread` 持仓扫描、`scan_position.py` | 日K周期阶段的加仓/减仓信号 + 挂单区间 + 置信度（`reasons` 含分时资金路径软提示） |
+| 分时资金形态 | 盯盘 `_run_once_new`、`T0MonitorThread`（`record_flow_path_alerts`） | 本地 1 分钟资金流路径形态：偏空=冲高派发（峰值回吐≥60% 且尾盘/近30分流出）、偏多=翻正回流、中性=尾盘回流未翻正；同标的同方向 1800 秒节流。`--type 形态/派发` 过滤 |
 
 ## 数据来源与时效
 
 - 日志文件：`state/intraday_alerts.jsonl`，**append-only 按天累积**，每行一个事件。
 - 写入模块：`app/alert_journal.py`；盯盘主循环、T0 监控线程、scan_position 批量扫描共用。
 - **同类节流**：同一 `(代码, 类别, 方向)` 在 300 秒内（加减仓 1800 秒）只记一次，避免同一信号每轮扫描刷屏；因此日志是「信号首次出现」的时间线，不是逐轮快照。
-- 字段：`event_ts` / `date` / `time` / `code` / `name` / `category` / `direction`（bull/bear）/ `message` / `price` / `change_pct` / `main_net` / `main_pct` / `amount` / `extra`（加减仓含阶段、置信度、挂单区间、regime）。
+- 字段：`event_ts` / `date` / `time` / `code` / `name` / `category` / `direction`（bull/bear/neutral）/ `message` / `price` / `change_pct` / `main_net` / `main_pct` / `amount` / `extra`（加减仓含阶段、置信度、挂单区间、regime；分时资金形态含 peak_giveback/trough_recovery/tail_delta/last30_delta/turns）。
 
 ## 注意事项
 
