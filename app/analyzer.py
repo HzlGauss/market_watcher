@@ -485,6 +485,9 @@ def detect_split_order(ff, amount: float, change_pct: Optional[float]) -> Option
     """
     if not ff:
         return None
+    # 非东财口径（新浪实时/腾讯分笔）五档结构失真（小单/中单≈0），拆单检测不可信
+    if not getattr(ff, "is_eastmoney_caliber", True):
+        return None
 
     # 小单净占比（%）：优先直接字段，回退到净额/成交额
     if ff.small_pct is not None:
@@ -833,12 +836,14 @@ def analyze(
                         alert_count += 1
 
             # 主力大幅买入
+            src_tag = ""
+            if ff is not None and not ff.is_eastmoney_caliber:
+                src_tag = f"〔{ff.source_label}口径〕"
             if inflow > 0 and inflow_pct >= buy_threshold:
                 context = f"(涨{cp:+.1f}%)" if cp and cp > 0 else (f"(跌{cp:+.1f}%)" if cp and cp < 0 else "(平盘)")
                 trend_str = f" {flow_trend}" if flow_trend else ""
                 intense_str = f" {flow_intensity}" if flow_intensity else ""
                 if ff:
-                    struct = ff.flow_structure
                     if ff.is_institution_absorbing:
                         items.append(f"🔵🔥 机构深度吸筹{context}{trend_str}{intense_str}(超大单+{ff.super_large_net/1e8:.2f}亿,中单{ff.medium_net/1e8:+.2f}亿,散户{ff.small_net/1e8:+.2f}亿)")
                     elif ff.is_institution_driven:
@@ -847,7 +852,7 @@ def analyze(
                         items.append(f"🔵 游资活跃{context}{trend_str}(中单{ff.medium_net/1e8:+.2f}亿,主力{ff.main_net/1e8:+.2f}亿)")
                     else:
                         extra = f",总体{total_net/1e8:+.2f}亿" if total_net is not None else ""
-                        items.append(f"🔵 主力买入{context}{trend_str}(净{inflow/1e8:.2f}亿,占{inflow_pct:.0f}%{extra})")
+                        items.append(f"🔵 主力买入{context}{trend_str}(净{inflow/1e8:.2f}亿,占{inflow_pct:.0f}%{extra}){src_tag}")
                 else:
                     items.append(f"🔵 主力买入{context}{trend_str}(净{inflow/1e8:.2f}亿,占{inflow_pct:.0f}%)")
                 alert_count += 1
@@ -863,7 +868,7 @@ def analyze(
                         items.append(f"🔴 主力出逃{context}{trend_str}(主力{ff.main_net/1e8:+.2f}亿,散户接盘+{ff.small_net/1e8:.2f}亿)")
                     else:
                         extra = f",总体{total_net/1e8:+.2f}亿" if total_net is not None else ""
-                        items.append(f"🔴 主力卖出{context}{trend_str}(净{inflow/1e8:.2f}亿,占{abs(inflow_pct):.0f}%{extra})")
+                        items.append(f"🔴 主力卖出{context}{trend_str}(净{inflow/1e8:.2f}亿,占{abs(inflow_pct):.0f}%{extra}){src_tag}")
                 else:
                     items.append(f"🔴 主力卖出{context}{trend_str}(净{inflow/1e8:.2f}亿,占{abs(inflow_pct):.0f}%)")
                 alert_count += 1
@@ -877,18 +882,18 @@ def analyze(
             main_outflow = inflow < 0 and abs(inflow_pct) >= sell_threshold  # 主力净流出占比达标
             main_inflow = inflow > 0 and inflow_pct >= diverge_threshold  # 主力净流入占比达标
             if cp is not None and cp > diverge_price and main_outflow:
-                if ff and ff.super_large_net is not None and ff.super_large_net < 0:
+                if ff and ff.is_eastmoney_caliber and ff.super_large_net is not None and ff.super_large_net < 0:
                     msg = f"⚠️ 拉升出货(涨{cp:+.1f}%但超大单净流出{abs(ff.super_large_net)/1e8:.2f}亿)"
                 else:
-                    msg = f"⚠️ 拉升出货(涨{cp:+.1f}%但主力净流出{inflow/1e8:.2f}亿,占{abs(inflow_pct):.0f}%)"
+                    msg = f"⚠️ 拉升出货(涨{cp:+.1f}%但主力净流出{inflow/1e8:.2f}亿,占{abs(inflow_pct):.0f}%){src_tag}"
                 priority_items.append(msg)
                 journal_events.append({"category": "量价背离", "direction": "bear", "message": msg})
                 alert_count += 1
             elif cp is not None and cp < -diverge_price and main_inflow:
-                if ff and ff.is_institution_driven:
+                if ff and ff.is_eastmoney_caliber and ff.is_institution_driven:
                     msg = f"💎 打压吸筹(跌{cp:+.1f}%但超大单流入+{ff.super_large_net/1e8:.2f}亿)"
                 else:
-                    msg = f"💎 打压吸筹(跌{cp:+.1f}%但主力净流入{inflow/1e8:.2f}亿,占{inflow_pct:.0f}%)"
+                    msg = f"💎 打压吸筹(跌{cp:+.1f}%但主力净流入{inflow/1e8:.2f}亿,占{inflow_pct:.0f}%){src_tag}"
                 priority_items.append(msg)
                 journal_events.append({"category": "量价背离", "direction": "bull", "message": msg})
                 alert_count += 1

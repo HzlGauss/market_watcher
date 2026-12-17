@@ -359,7 +359,59 @@ def _local_flow_daily(code, days=6):
         return []
 
 
-def _flow_persistence(daily):
+def _mx_daily_rows(flow_rows):
+    """妙想日线资金流行 → 逐日序列（与 _local_flow_daily 同结构；仅日末主力净额）。"""
+    out = []
+    for d, row in flow_rows or []:
+        main = _row_main_net(row)
+        if main is None:
+            continue
+        m = _DATE_RE.search(str(d or ""))
+        if not m:
+            continue
+        try:
+            day_obj = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        out.append({"date": day_obj, "n": 0, "first_ts": None, "last_ts": None,
+                    "first_main": None, "last_main": main, "last_chg": None})
+    out.sort(key=lambda r: r["date"])
+    return out
+
+
+def _flow_daily_merged(code, flow_rows=None, mx=None, name="", days=6):
+    """逐日资金流序列（持续性/连续天数用）：本地东财为主 + 降级日妙想日线补齐。
+
+    东财被封锁降级当天（12-16/17 等），`_local_flow_daily` 只统计 eastmoney/miaoxiang，
+    当日会缺；此时用妙想 query_structured 的日线 5 档（同为东财口径，含今日收盘值）
+    补缺，保证「连续流入天数 / 近N日正日占比」不停更且不混口径。
+    返回 (daily_list, source_label, as_of_date)。
+    """
+    local = _local_flow_daily(code)
+    today = date.today()
+    if local and local[-1].get("date") == today:
+        return local[-days:], "本地东财", today
+    rows = flow_rows
+    if rows is None and mx is not None:
+        try:
+            rows = _fetch_stock_flow(mx, code, name)
+        except Exception:
+            rows = []
+    mx_daily = _mx_daily_rows(rows)
+    if mx_daily:
+        merged = {r["date"]: r for r in local}
+        # 妙想日线为完整全天口径，优先覆盖本地可能残缺的行（如降级当天上午的东财半截值）
+        for r in mx_daily:
+            merged[r["date"]] = r
+        daily = [merged[d] for d in sorted(merged)][-days:]
+        as_of = daily[-1]["date"]
+        src = "妙想日线" if as_of == today else "本地东财+妙想日线"
+        return daily, src, as_of
+    as_of = local[-1]["date"] if local else None
+    return local[-days:], "本地东财", as_of
+
+
+def _flow_persistence(daily, source=None, as_of=None):
     """从逐日资金流序列提炼「持续性 + 转向」指标。
 
     pos_days/n：近 N 日（日末快照）主力净流入为正的天数；
@@ -382,7 +434,8 @@ def _flow_persistence(daily):
         else:
             break
     today = daily[-1] if daily and daily[-1].get("date") == date.today() else None
-    provisional = today is not None
+    # 妙想日线补齐的今日只有日末值（first_ts=None）→ 不是盘中 provisional
+    provisional = bool(today and today.get("first_ts") is not None)
     turn = None
     if today and today.get("first_main") is not None and today.get("last_main") is not None:
         f, l = today["first_main"], today["last_main"]
@@ -391,7 +444,8 @@ def _flow_persistence(daily):
                 "t0": today.get("first_ts"), "t1": today.get("last_ts"),
                 "chg": today.get("last_chg")}
     return {"pos_days": pos_days, "n": n, "consec": consec, "sign": sign,
-            "provisional": provisional, "today_turn": turn, "daily": daily}
+            "provisional": provisional, "today_turn": turn, "daily": daily,
+            "source": source, "as_of": as_of}
 
 
 def _fmt_flow_persistence(p):
@@ -411,6 +465,18 @@ def _fmt_flow_persistence(p):
             parts.append(f"日内{'走强' if t['swing'] > 0 else '走弱'}"
                          f" {_fmt_amt(t['first'])}→{_fmt_amt(t['last'])}"
                          f"（{t['t0']:%H:%M}→{t['t1']:%H:%M}）")
+    notes = []
+    src = p.get("source")
+    if src and src != "本地东财":
+        notes.append(str(src))
+    as_of = p.get("as_of")
+    if as_of is not None and as_of != date.today():
+        try:
+            notes.append(f"截至{as_of:%m-%d}")
+        except Exception:
+            pass
+    if notes:
+        parts.append("（" + "·".join(notes) + "）")
     return " | ".join(parts)
 
 
@@ -908,6 +974,7 @@ def main(argv=None):
             if _ts is not None and _ts.hour * 60 + _ts.minute >= cutoff:
                 local_main = local_flow["main_net"]
         # 资金流（个股/ETF 分口径）
+        flow_rows = None
         if is_etf:
             main_net, _ = _fetch_etf_flow(mx, code, name)  # 只取主力净流入，忽略妙想「净申购额估算值」（失真）
             sub = sub_src = sub_date = None
@@ -938,8 +1005,9 @@ def main(argv=None):
             main_inflow_1d = today_main / 1e8 if today_main is not None else None
             main_inflow_5d = cum5 / 1e8 if cum5 else None
 
-        # 资金持续性 + 日内转向（本地逐日/逐笔序列，个股与 ETF 通用）
-        flow["persistence"] = _flow_persistence(_local_flow_daily(code))
+        # 资金持续性 + 日内转向（本地逐日为主；东财降级日本地缺当日时用妙想日线补齐）
+        _daily, _pers_src, _pers_as_of = _flow_daily_merged(code, flow_rows, mx=mx, name=name)
+        flow["persistence"] = _flow_persistence(_daily, source=_pers_src, as_of=_pers_as_of)
         # 分时资金路径（当日 1 分钟累计序列：时段分布/峰值回吐/尾盘/翻向/五档结构）
         try:
             flow["shape"] = _intraday_flow_shape(_local_flow_series(code))

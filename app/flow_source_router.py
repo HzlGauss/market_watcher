@@ -47,6 +47,7 @@ class FlowSourceRouter:
         self._today_fn = today_fn or (lambda: date.today())
         self._lock = threading.RLock()
         self._state: Optional[dict] = None
+        self._disk_sig = None  # 最近一次读/写盘的文件签名（多进程收敛用）
 
     # ---- 基础 ----
 
@@ -62,6 +63,10 @@ class FlowSourceRouter:
             "demoted_at": None,
             "rt_primary": EASTMONEY,
             "series_primary": EASTMONEY,
+            "preflight_done": False,
+            "preflight_ok": None,
+            "preflight_at": None,
+            "preflight_detail": None,
             "log": [],
             "history": dict(history or {}),
         }
@@ -76,6 +81,7 @@ class FlowSourceRouter:
             "rt_primary": st.get("rt_primary") or EASTMONEY,
             "series_primary": st.get("series_primary") or EASTMONEY,
             "demoted_at": st.get("demoted_at"),
+            "preflight_ok": st.get("preflight_ok"),
         }
         # 只保留最近 N 天
         if len(history) > _HISTORY_KEEP:
@@ -91,19 +97,53 @@ class FlowSourceRouter:
         except Exception:
             return None
 
+    def _disk_signature(self):
+        """状态文件签名 (mtime_ns, size)；文件不存在返回 None。"""
+        try:
+            s = self._path.stat()
+            return (s.st_mtime_ns, s.st_size)
+        except Exception:
+            return None
+
     def _write_disk(self, st: dict) -> None:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._path.with_suffix(self._path.suffix + ".tmp")
             tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(tmp, self._path)
+            self._disk_sig = self._disk_signature()
         except Exception as e:
             log.debug(f"资金流主源状态落盘失败: {e}")
 
+    def _merge_disk_state(self, disk: dict, today: str, history: dict) -> dict:
+        merged = self._new_state(today, history)
+        merged.update({k: v for k, v in disk.items() if k != "history"})
+        merged["history"] = history
+        return merged
+
     def _ensure(self) -> dict:
-        """取今日状态（必要时加载/跨日重置）。调用方需持锁。"""
+        """取今日状态（必要时加载/跨日重置/同步其它进程的落盘变化）。调用方需持锁。
+
+        多进程（盯盘主进程 + skill / 回补脚本）共用同一个状态文件：内存状态若与磁盘
+        签名不一致，重新读盘合并，保证「另一个进程已降级」能被当前进程立刻看到。
+        """
         today = self._today_str()
+        sig = self._disk_signature()
         if self._state is not None and self._state.get("date") == today:
+            if sig is not None and sig != self._disk_sig:
+                disk = self._read_disk()
+                if disk and disk.get("date") == today:
+                    history = (disk.get("history")
+                               if isinstance(disk.get("history"), dict)
+                               else dict(self._state.get("history") or {}))
+                    self._state = self._merge_disk_state(disk, today, history)
+                elif disk and disk.get("date") and disk.get("date") != today:
+                    history = dict(self._state.get("history") or {})
+                    self._archive(self._state, history)
+                    self._state = self._new_state(today, history)
+                    self._write_disk(self._state)
+                    return self._state
+                self._disk_sig = sig
             return self._state
 
         disk = self._read_disk()
@@ -117,13 +157,12 @@ class FlowSourceRouter:
                 self._write_disk(self._state)
                 return self._state
             # 同日：补齐缺失字段后复用
-            merged = self._new_state(today, history)
-            merged.update({k: v for k, v in disk.items() if k != "history"})
-            merged["history"] = history
-            self._state = merged
+            self._state = self._merge_disk_state(disk, today, history)
+            self._disk_sig = sig
             return self._state
 
         self._state = self._new_state(today, history)
+        self._disk_sig = sig
         return self._state
 
     # ---- 查询 ----
@@ -176,6 +215,58 @@ class FlowSourceRouter:
 
     # ---- 状态迁移 ----
 
+    def preflight_done(self) -> bool:
+        """今日开盘后 pre-flight 探测是否已有结论（已降级也算已完成）。"""
+        with self._lock:
+            st = self._ensure()
+            return bool(st.get("preflight_done")) or bool(st.get("eastmoney_demoted"))
+
+    def _demote_locked(self, st: dict, reason: str) -> bool:
+        """（持锁）把东财判为当日不可用并落盘。若已降级返回 False。"""
+        if st.get("eastmoney_demoted"):
+            return False
+        st["eastmoney_demoted"] = True
+        st["rt_primary"] = SINA_RT
+        st["series_primary"] = TENCENT_TICK
+        st["demoted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        st.setdefault("log", []).append({
+            "ts": st["demoted_at"],
+            "from": EASTMONEY,
+            "to_rt": SINA_RT,
+            "to_series": TENCENT_TICK,
+            "reason": reason,
+        })
+        self._write_disk(st)
+        return True
+
+    def demote_eastmoney(self, reason: str = "人工/探测判定不可用") -> bool:
+        """立即降级（当日不回切）。返回是否「刚刚降级」。"""
+        with self._lock:
+            st = self._ensure()
+            return self._demote_locked(st, reason)
+
+    def mark_preflight(self, ok: bool, detail: str = "") -> bool:
+        """记录开盘后 pre-flight 探测结论；失败则立即降级。返回是否「刚刚降级」。
+
+        与 `record_eastmoney_failure` 的 3 连败滞回不同：pre-flight 是固定参照标的
+        开盘后多抽（覆盖 push2/push2delay）后的结论，失败即视为今日东财不可用。
+        """
+        with self._lock:
+            st = self._ensure()
+            st["preflight_done"] = True
+            st["preflight_ok"] = bool(ok)
+            st["preflight_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            st["preflight_detail"] = detail or None
+            if ok:
+                if not st.get("eastmoney_demoted"):
+                    st["eastmoney_fail_streak"] = 0
+                self._write_disk(st)
+                return False
+            if st.get("eastmoney_demoted"):
+                self._write_disk(st)
+                return False
+            return self._demote_locked(st, detail or "pre-flight 探测失败")
+
     def record_eastmoney_success(self) -> None:
         """东财 fflow 本次成功：清零失败计数（已降级则忽略，当日不回切）。"""
         with self._lock:
@@ -194,19 +285,8 @@ class FlowSourceRouter:
                 return False
             st["eastmoney_fail_streak"] = int(st.get("eastmoney_fail_streak") or 0) + 1
             if st["eastmoney_fail_streak"] >= self._fail_threshold:
-                st["eastmoney_demoted"] = True
-                st["rt_primary"] = SINA_RT
-                st["series_primary"] = TENCENT_TICK
-                st["demoted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                st.setdefault("log", []).append({
-                    "ts": st["demoted_at"],
-                    "from": EASTMONEY,
-                    "to_rt": SINA_RT,
-                    "to_series": TENCENT_TICK,
-                    "reason": f"连续 {st['eastmoney_fail_streak']} 次失败",
-                })
-                self._write_disk(st)
-                return True
+                return self._demote_locked(
+                    st, f"连续 {st['eastmoney_fail_streak']} 次失败")
             self._write_disk(st)
             return False
 

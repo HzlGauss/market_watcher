@@ -784,7 +784,10 @@ def _run_once_new(config: Config, north_fetcher: NorthFlowFetcher, data_pool,
                     entry["change_pct"] = q.change_pct
                 if q.main_net_inflow is not None:
                     entry["main_net_inflow"] = q.main_net_inflow
-                    if q.amount and q.amount > 0:
+                    # 纵向异动基线只收东财口径（eastmoney/miaoxiang）；新浪实时/腾讯分笔
+                    # 与东财主力方向仅约 62% 一致，写入基线会污染 z-score
+                    if q.amount and q.amount > 0 and (
+                            q.fund_flow is None or q.fund_flow.is_eastmoney_caliber):
                         entry["flow_pct"] = round(q.main_net_inflow / q.amount * 100, 2)
                         today_flow_pcts[q.code] = entry["flow_pct"]
                     # 滚动记录日内累计资金流峰值/谷值，供峰谷折返（早于符号翻转的转向）检测。

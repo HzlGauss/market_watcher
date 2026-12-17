@@ -99,34 +99,48 @@ class FundFlowDetail:
         }.get(self.source, "东财")
 
     @property
+    def is_eastmoney_caliber(self) -> bool:
+        """是否东财逐笔口径（东财 fflow / 妙想）。新浪实时、腾讯分笔是 3 秒快照法，
+        小单/中单几乎恒为 0，五档结构类标签不可信（实测主力方向仅约 62% 与东财一致）。"""
+        return (self.source or "eastmoney").strip().lower() in ("eastmoney", "miaoxiang")
+
+    @property
     def is_valid(self) -> bool:
         """数据是否有效（至少有主力净流入数据）"""
         return self.main_net is not None
 
     @property
     def is_institution_driven(self) -> bool:
-        """是否机构主导（超大单净买 + 散户净卖）"""
+        """是否机构主导（超大单净买 + 散户净卖）；非东财口径下五档结构不可信，返回 False"""
+        if not self.is_eastmoney_caliber:
+            return False
         if self.super_large_net is None or self.small_net is None:
             return False
         return self.super_large_net > 0 and self.small_net < 0
 
     @property
     def is_retail_driven(self) -> bool:
-        """是否散户主导（小单净买为主，主力净卖或中性）"""
+        """是否散户主导（小单净买为主，主力净卖或中性）；非东财口径返回 False"""
+        if not self.is_eastmoney_caliber:
+            return False
         if self.small_net is None or self.main_net is None:
             return False
         return self.small_net > 0 and self.main_net <= 0
 
     @property
     def is_distribution(self) -> bool:
-        """是否主力出货散户接盘（跌或平盘时超大单出+散户接）"""
+        """是否主力出货散户接盘（跌或平盘时超大单出+散户接）；非东财口径返回 False"""
+        if not self.is_eastmoney_caliber:
+            return False
         if self.super_large_net is None or self.small_net is None:
             return False
         return self.super_large_net < 0 and self.small_net > 0
 
     @property
     def is_mid_capital_active(self) -> bool:
-        """中单活跃（游资/私募/大户主导，中单净流入占比 > 50%）"""
+        """中单活跃（游资/私募/大户主导，中单净流入占比 > 50%）；非东财口径返回 False"""
+        if not self.is_eastmoney_caliber:
+            return False
         if self.medium_net is None or self.main_net is None:
             return False
         total = abs(self.medium_net) + abs(self.main_net)
@@ -136,7 +150,9 @@ class FundFlowDetail:
 
     @property
     def is_institution_absorbing(self) -> bool:
-        """机构吸筹深化（超大单净流入，且中单+小单都净流出）"""
+        """机构吸筹深化（超大单净流入，且中单+小单都净流出）；非东财口径返回 False"""
+        if not self.is_eastmoney_caliber:
+            return False
         if self.super_large_net is None or self.medium_net is None or self.small_net is None:
             return False
         return (self.super_large_net > 0
@@ -145,9 +161,15 @@ class FundFlowDetail:
 
     @property
     def flow_structure(self) -> str:
-        """资金结构标签"""
+        """资金结构标签（非东财口径只保留主力方向，不输出五档结构标签）"""
         if not self.is_valid:
             return "无数据"
+        if not self.is_eastmoney_caliber:
+            if self.main_net and self.main_net > 0:
+                return "主力偏多(降级口径)"
+            if self.main_net and self.main_net < 0:
+                return "主力偏空(降级口径)"
+            return "均衡"
         if self.is_institution_absorbing:
             return "机构主导(中小资金出逃)"
         if self.is_institution_driven:
@@ -168,9 +190,11 @@ class FundFlowDetail:
     def total_net(self) -> Optional[float]:
         """总体净流入（元）= 超大单 + 大单 + 中单 + 小单（全部订单类型）
 
-        仅当四档分类都齐全时才返回合计值；新浪兜底数据缺少大/中/小单，
-        此时返回 None（无法得出可信的总体净流入）。
+        仅东财口径且四档分类都齐全时才返回合计值；新浪兜底/腾讯分笔的五档结构失真，
+        返回 None（无法得出可信的总体净流入）。
         """
+        if not self.is_eastmoney_caliber:
+            return None
         if None in (self.super_large_net, self.large_net, self.medium_net, self.small_net):
             return None
         return (self.super_large_net + self.large_net

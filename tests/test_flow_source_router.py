@@ -145,11 +145,16 @@ def test_watcher_refresh_flow_sticky_demotion(tmp_path):
         return FundFlowDetail(main_net=1.0, source="sina_rt")
 
     with patch.object(df, "get_flow_router", return_value=router), \
+         patch.object(df, "_now", return_value=datetime(2026, 12, 16, 10, 0)), \
+         patch.object(df, "_flow_today_ready", return_value=True), \
+         patch.object(df, "probe_eastmoney_available", return_value=(True, "ok")), \
          patch.object(df, "fetch_fund_flow_intraday_series", side_effect=fake_em), \
          patch.object(df, "_fetch_fund_flow_sina_realtime", side_effect=fake_sina), \
          patch("app.intraday_store.write_snapshot"), \
          patch.object(df.time, "sleep"):
         cache._refresh_flow()
+        assert router.preflight_done() is True
+        assert router.state()["preflight_ok"] is True
         # 前 3 只连续东财失败 → 第 3 只触发降级；第 3、4 只立刻改用新浪
         assert router.is_eastmoney_demoted() is True
         assert sina_calls == ["512480", "159801"]
@@ -167,3 +172,166 @@ def test_watcher_refresh_flow_sticky_demotion(tmp_path):
         # 次日重置后恢复东财主源
         router._today_fn = _Clock(date(2026, 12, 17))
         assert router.is_eastmoney_demoted() is False
+
+
+# ---------------------------------------------------------------- 开盘后 pre-flight 探测
+
+
+def test_preflight_failure_demotes_before_item_loop(tmp_path):
+    from app import data_fetcher as df
+
+    router = FlowSourceRouter(state_path=tmp_path / "s.json", fail_threshold=3,
+                              today_fn=_Clock(date(2026, 12, 17)))
+    items = [SimpleNamespace(code=c, market="SH", name=c) for c in
+             ("588200", "588710", "512480", "159801")]
+    cache = df.BackgroundDataCache(items)
+    sina_calls = []
+    em_calls = []
+
+    def fake_em(*a, **k):
+        em_calls.append(a)
+        return None
+
+    def fake_sina(code, market="SH"):
+        sina_calls.append(code)
+        return FundFlowDetail(main_net=1.0, source="sina_rt")
+
+    with patch.object(df, "get_flow_router", return_value=router), \
+         patch.object(df, "_flow_today_ready", return_value=True), \
+         patch.object(df, "probe_eastmoney_available", return_value=(False, "参照 510300 探测失败")), \
+         patch.object(df, "fetch_fund_flow_intraday_series", side_effect=fake_em), \
+         patch.object(df, "_fetch_fund_flow_sina_realtime", side_effect=fake_sina), \
+         patch("app.intraday_store.write_snapshot"), \
+         patch.object(df.time, "sleep"):
+        cache._refresh_flow(now=datetime(2026, 12, 17, 9, 40))
+        st = router.state()
+        assert st["eastmoney_demoted"] is True
+        assert st["preflight_done"] is True and st["preflight_ok"] is False
+        assert "510300" in st["log"][-1]["reason"]
+        # pre-flight 失败即降级，逐只东财探测被跳过，全部直接走新浪实时
+        assert em_calls == []
+        assert sorted(sina_calls) == sorted(["588200", "588710", "512480", "159801"])
+
+
+def test_preflight_success_keeps_eastmoney_until_item_failures(tmp_path):
+    from app import data_fetcher as df
+
+    router = FlowSourceRouter(state_path=tmp_path / "s.json", fail_threshold=3,
+                              today_fn=_Clock(date(2026, 12, 17)))
+    items = [SimpleNamespace(code=c, market="SH", name=c) for c in ("588200",)]
+    cache = df.BackgroundDataCache(items)
+
+    mock_series = [{"ts": datetime(2026, 12, 17, 9, 40), "main": 1e7, "small": -1e6,
+                    "medium": -2e6, "large": 3e6, "super_large": 7e6,
+                    "main_pct": 1.0, "small_pct": -0.1, "medium_pct": -0.2,
+                    "large_pct": 0.3, "super_large_pct": 0.7}]
+
+    with patch.object(df, "get_flow_router", return_value=router), \
+         patch.object(df, "_flow_today_ready", return_value=True), \
+         patch.object(df, "probe_eastmoney_available", return_value=(True, "ok")), \
+         patch.object(df, "fetch_fund_flow_intraday_series", return_value=mock_series), \
+         patch("app.intraday_store.write_series"), \
+         patch.object(df.time, "sleep"):
+        cache._refresh_flow(now=datetime(2026, 12, 17, 9, 40))
+        st = router.state()
+        assert st["eastmoney_demoted"] is False
+        assert st["preflight_done"] is True and st["preflight_ok"] is True
+        assert cache.get_data("588200")["fund_flow"].main_net == 1e7
+
+
+def test_preflight_skipped_before_open_gate(tmp_path):
+    from app import data_fetcher as df
+
+    router = FlowSourceRouter(state_path=tmp_path / "s.json", fail_threshold=3,
+                              today_fn=_Clock(date(2026, 12, 17)))
+    items = [SimpleNamespace(code="588200", market="SH", name="x")]
+    cache = df.BackgroundDataCache(items)
+    with patch.object(df, "get_flow_router", return_value=router), \
+         patch.object(df, "_flow_today_ready", return_value=True), \
+         patch.object(df, "probe_eastmoney_available") as probe, \
+         patch.object(df, "fetch_fund_flow_intraday_series") as em:
+        cache._refresh_flow(now=datetime(2026, 12, 17, 9, 23))
+        assert probe.call_count == 0 and em.call_count == 0
+        assert router.is_eastmoney_demoted() is False
+        assert router.preflight_done() is False
+
+
+def test_router_preflight_state_persisted_and_reloaded(tmp_path):
+    path = tmp_path / "s.json"
+    r = FlowSourceRouter(state_path=path, fail_threshold=3,
+                         today_fn=_Clock(date(2026, 12, 17)))
+    assert r.preflight_done() is False
+    newly = r.mark_preflight(False, detail="探测失败")
+    assert newly is True and r.preflight_done() is True
+    r2 = FlowSourceRouter(state_path=path, fail_threshold=3,
+                          today_fn=_Clock(date(2026, 12, 17)))
+    assert r2.is_eastmoney_demoted() is True
+    assert r2.state()["preflight_ok"] is False
+    # 多进程：r 内存里已降级；r3 从磁盘读到的状态一致
+    r3 = FlowSourceRouter(state_path=path, fail_threshold=3,
+                          today_fn=_Clock(date(2026, 12, 17)))
+    assert r3.rt_primary() == "sina_rt"
+    assert r3.preflight_done() is True
+
+
+def test_router_sees_other_process_demotion_without_restart(tmp_path):
+    """另一个进程写盘降级后，已加载内存状态的实例应能同步看到（只读端不用重启）。"""
+    path = tmp_path / "s.json"
+    a = FlowSourceRouter(state_path=path, fail_threshold=3,
+                         today_fn=_Clock(date(2026, 12, 17)))
+    b = FlowSourceRouter(state_path=path, fail_threshold=3,
+                         today_fn=_Clock(date(2026, 12, 17)))
+    assert b.preflight_done() is False  # b 先读盘为未降级
+    a.mark_preflight(False, detail="探测失败")
+    assert b.is_eastmoney_demoted() is True
+    assert b.preflight_done() is True
+    assert b.rt_primary() == "sina_rt"
+
+
+def test_mx_anchor_sampling_only_on_demoted_day_and_tail_window(tmp_path):
+    from app import data_fetcher as df
+
+    router = FlowSourceRouter(state_path=tmp_path / "s.json", fail_threshold=3,
+                              today_fn=_Clock(date(2026, 12, 17)))
+    router.mark_preflight(False, detail="探测失败")
+    cache = df.BackgroundDataCache([])
+    cache._mx_anchor_items = [("000333", "美的集团", "SZ"), ("588200", "科创芯片ETF", "SH")]
+    calls = []
+    writes = []
+
+    def fake_mx(code, market="SZ", name=""):
+        calls.append(code)
+        return FundFlowDetail(main_net=1e8, super_large_net=5e7, large_net=5e7,
+                              medium_net=-1e7, small_net=-9e7, source="miaoxiang")
+
+    with patch.object(df, "get_flow_router", return_value=router), \
+         patch.object(df, "_is_trading_session_now", return_value=True), \
+         patch.object(df, "_mx_anchor_config", return_value=(True, 900)), \
+         patch.object(df, "fetch_fund_flow_miaoxiang", side_effect=fake_mx), \
+         patch("app.intraday_store.write_snapshot",
+               side_effect=lambda *a, **k: writes.append(a[0])), \
+         patch.object(df.time, "sleep"):
+        cache._maybe_refresh_mx_anchor(now=datetime(2026, 12, 17, 10, 0))
+        assert calls == ["000333", "588200"]
+        assert writes == ["000333", "588200"]
+        # 间隔未到不重复采
+        calls.clear()
+        cache._maybe_refresh_mx_anchor(now=datetime(2026, 12, 17, 10, 5))
+        assert calls == []
+        # 尾盘窗口强制补一次（即使未到间隔）
+        cache._maybe_refresh_mx_anchor(now=datetime(2026, 12, 17, 14, 55))
+        assert sorted(calls) == sorted(["000333", "588200"])
+
+
+def test_mx_anchor_skipped_when_eastmoney_available(tmp_path):
+    from app import data_fetcher as df
+
+    router = FlowSourceRouter(state_path=tmp_path / "s.json", fail_threshold=3,
+                             today_fn=_Clock(date(2026, 12, 17)))
+    cache = df.BackgroundDataCache([])
+    cache._mx_anchor_items = [("000333", "美的集团", "SZ")]
+    with patch.object(df, "get_flow_router", return_value=router), \
+         patch.object(df, "_is_trading_session_now", return_value=True), \
+         patch.object(df, "fetch_fund_flow_miaoxiang") as mx:
+        cache._maybe_refresh_mx_anchor(now=datetime(2026, 12, 17, 10, 0))
+        assert mx.call_count == 0

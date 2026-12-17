@@ -401,6 +401,7 @@ def main(argv=None):
                 main_src, main_ts = "本地", _ts
 
         # 资金流（个股/ETF 分口径）
+        flow_rows = None
         if is_etf:
             main_net, _ = (mx and CR._fetch_etf_flow(mx, code, name)) or (None, None)  # 忽略失真估算值
             sub = sub_src = sub_date = None
@@ -429,8 +430,9 @@ def main(argv=None):
             main_inflow_1d = today_main / 1e8 if today_main is not None else None
             main_inflow_5d = cum5 / 1e8 if cum5 else None
 
-        # 资金持续性 + 日内转向（本地逐日/逐笔序列，个股与 ETF 通用）
-        flow["persistence"] = CR._flow_persistence(CR._local_flow_daily(code))
+        # 资金持续性 + 日内转向（本地逐日为主；东财降级日本地缺当日时用妙想日线补齐）
+        _daily, _pers_src, _pers_as_of = CR._flow_daily_merged(code, flow_rows, mx=mx, name=name)
+        flow["persistence"] = CR._flow_persistence(_daily, source=_pers_src, as_of=_pers_as_of)
         # 分时资金路径（上午半日：覆盖到 11:15 之后、≥60 点才算「上午覆盖」）
         try:
             flow["shape"] = CR._intraday_flow_shape(CR._local_flow_series(code), session="noon")
