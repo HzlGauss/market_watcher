@@ -285,13 +285,14 @@ def _today_row_from_eastmoney(code: str):
         return None
 
 
-def _read_intraday_series(code: str) -> list[dict]:
+def _read_intraday_series(code: str, source: str | None = None) -> list[dict]:
     """读盯盘落库的当日日内资金流时序（data/fund_flow_intraday.duckdb）。
 
     盯盘时 BackgroundDataCache 会把当日 5 档资金流写入 duckdb（东财可用时整段
     1 分钟序列；被封禁时妙想/新浪实时单点快照，回补脚本还会写腾讯分笔重算）。
-    同一天可能存在多个来源，这里按 pick_day_source（去重分钟数最多 → 优先级）
-    只取一个来源，避免不同口径混成一条线。
+    同一天可能存在多个来源，默认按 pick_day_source（去重分钟数最多 → 优先级）
+    只取一个来源，避免不同口径混成一条线；给定 source 时只取该来源（用于把
+    妙想落库分时快照单独取出来做补充对照）。
     返回按时间升序的快照列表；无 duckdb（系统 python3）/ 无数据 / 非当日 → []。
     """
     db_path = _ROOT / "data" / "fund_flow_intraday.duckdb"
@@ -301,19 +302,20 @@ def _read_intraday_series(code: str) -> list[dict]:
         import duckdb
     except ImportError:
         return []
-    chosen = None
-    try:
-        from app.intraday_store import pick_day_source
-        preferred = None
+    chosen = source
+    if chosen is None:
         try:
-            from app.flow_source_router import get_flow_router
-            preferred = get_flow_router().preferred_series_source(date.today())
-        except Exception:
+            from app.intraday_store import pick_day_source
             preferred = None
-        chosen = pick_day_source(code, date.today(), db_path=db_path,
-                                 preferred_source=preferred)
-    except Exception:
-        chosen = None
+            try:
+                from app.flow_source_router import get_flow_router
+                preferred = get_flow_router().preferred_series_source(date.today())
+            except Exception:
+                preferred = None
+            chosen = pick_day_source(code, date.today(), db_path=db_path,
+                                     preferred_source=preferred)
+        except Exception:
+            chosen = None
     try:
         con = duckdb.connect(str(db_path), read_only=True)
         try:
@@ -440,6 +442,27 @@ def _enrich_local_rows(rows: list[dict], prices: dict, pre_close) -> list[dict]:
     return rows
 
 
+def _attach_miaoxiang_supplement(code: str, rows: list[dict], meta: dict, prices: dict,
+                                 pre_close) -> list[dict]:
+    """主序列未覆盖妙想口径时，把当日妙想落库分时快照也取出来做补充对照。
+
+    东财被封/无序列时，主序列往往回退到新浪实时/腾讯分笔（去重分钟数更多），
+    妙想落库的 15~30 分钟一档五档快照会因条数少而落选并被静默丢弃——但它才是
+    妙想口径的主力/超大单/大单序列，必须一并展示（单独列示、不并入主曲线）。
+
+    注意：妙想锚点只采 holdings.csv 里 show_flow=1 的标的落库，**不是所有标的
+    当日都有 miaoxiang 行**。没有就静默跳过（不生成补充段、不提示、不报错）。
+    """
+    primary_srcs = {r.get("source") or "eastmoney" for r in rows}
+    if meta.get("live") or "miaoxiang" in primary_srcs:
+        return rows
+    mx_rows = _enrich_local_rows(_read_intraday_series(code, source="miaoxiang"),
+                                 prices, pre_close)
+    if mx_rows:
+        meta["miaoxiang_rows"] = mx_rows
+    return rows
+
+
 def _intraday_rows(code: str) -> tuple[list[dict], dict]:
     """当日资金流时序：优先东财 1 分钟回补（完整分钟级），失败回退盯盘落库快照。
 
@@ -526,7 +549,8 @@ def _intraday_rows(code: str) -> tuple[list[dict], dict]:
                     and len(local_rows) > len(rows) * 1.5):
                 meta["alt_source"] = local_src
                 meta["live"] = False
-                return _enrich_local_rows(local_rows, prices, pre_close), meta
+                out = _enrich_local_rows(local_rows, prices, pre_close)
+                return _attach_miaoxiang_supplement(code, out, meta, prices, pre_close), meta
         # 按分钟合并本地落库：东财实时值覆盖同分钟落库值，落库只补东财没有的分钟。
         # 只并入东财口径（东财/妙想）的本地行，不同口径不拼进东财实时序列。
         local_rows = _enrich_local_rows(
@@ -561,7 +585,8 @@ def _intraday_rows(code: str) -> tuple[list[dict], dict]:
         _src = local_rows[0].get("source") or "eastmoney"
         if _src not in ("eastmoney", "miaoxiang"):
             meta["alt_source"] = _src
-    return _enrich_local_rows(local_rows, prices, pre_close), meta
+    out = _enrich_local_rows(local_rows, prices, pre_close)
+    return _attach_miaoxiang_supplement(code, out, meta, prices, pre_close), meta
 
 
 # --- 终端 braille 折线（把当日时序画成 Unicode 盲文字符曲线，直接在 CMD 内显示） ---
@@ -660,6 +685,8 @@ def _print_intraday_curve(rows, live: bool = True) -> None:
         src_name = "腾讯分笔重算"
     elif src_set == {"sina_rt"}:
         src_name = "新浪实时快照"
+    elif src_set == {"miaoxiang"}:
+        src_name = "妙想"
     elif any(r.get("min1") for r in src_rows):
         # 本次没拉到东财时，整分钟行只可能是历史回补的落库数据，必须与「实时」区分开
         src_name = "东财1分钟" if live else "东财1分钟·落库"
@@ -767,9 +794,17 @@ def _print_intraday_series(code: str) -> None:
     if shape_txt:
         print(f"  分时资金路径: {shape_txt}")
         print()
-    # 1 分钟序列约 240 行，表格按 5 分钟抽样展示（曲线仍是全量分钟线）
+    _print_rows_table(rows)
+    # 妙想落库分时快照补充（主序列非妙想口径时，单独列示，不并入主曲线）
+    mx_rows = meta.get("miaoxiang_rows")
+    if mx_rows:
+        _print_miaoxiang_supplement(code, mx_rows)
+
+
+def _print_rows_table(rows, sample: bool = True) -> None:
+    """打印当日分时快照表（>60 行按 5 分钟抽样；来源列按实际渠道标注）。"""
     table_rows = rows
-    if len(rows) > 60:
+    if sample and len(rows) > 60:
         table_rows = [r for i, r in enumerate(rows) if i % 5 == 0 or i == len(rows) - 1]
         print(f"  （下方表格按 5 分钟抽样；曲线为全量 {len(rows)} 个分钟点）")
     print("  时间      价格     涨跌幅%  主力     超大单   大单     中单     小单     主力占比%  量比    换手%   来源")
@@ -781,10 +816,12 @@ def _print_intraday_series(code: str) -> None:
             src = "腾讯分笔"
         elif _src == "sina_rt":
             src = "新浪实时"
+        elif _src == "miaoxiang":
+            src = "妙想"
         elif r.get("min1"):
             src = "东财·1分"
         else:
-            src = "妙想" if _src == "miaoxiang" else "东财"
+            src = "东财"
         cells = [
             _f(r["price"], 3),
             _f_pct(r["change_pct"]),
@@ -799,6 +836,23 @@ def _print_intraday_series(code: str) -> None:
         ]
         print(f"  {hhmm:<8}  " + "  ".join(cells) + f"   {src}")
     print()
+
+
+def _print_miaoxiang_supplement(code: str, rows: list[dict]) -> None:
+    """打印妙想落库分时快照（补充对照）：braille 主力曲线 + 快照表。
+
+    主序列可能是东财封禁后的新浪实时/腾讯分笔替代源，口径与妙想不同，
+    故单独成段，提醒不可直接横比。
+    """
+    last_ts = rows[-1]["ts"]
+    last_hhmm = last_ts.strftime("%H:%M") if hasattr(last_ts, "strftime") else str(last_ts)[11:16]
+    print("=" * 72)
+    print(f"【妙想分时落库（补充对照）】{code}  共 {len(rows)} 个快照 · 数据止于 {last_hhmm}")
+    print("  ⚠️ 妙想五档口径与上方主序列（替代源）不同，单列展示、不并入主曲线；"
+          "数值以妙想口径为准，勿与上方直接横比")
+    print("=" * 72)
+    _print_intraday_curve(rows, live=False)
+    _print_rows_table(rows)
 
 
 def _parse_args(argv):
