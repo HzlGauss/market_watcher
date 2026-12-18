@@ -21,10 +21,12 @@ class HttpClient:
         timeout: int = 10,
         max_retries: int = 2,
         verify_ssl: Union[bool, str] = True,
+        allow_redirects: bool = True,
     ):
         self._base_url = base_url
         self._timeout = timeout
         self._verify_ssl = verify_ssl
+        self._allow_redirects = allow_redirects
         self._session = self._create_session(max_retries)
         if headers:
             self._session.headers.update(headers)
@@ -62,10 +64,16 @@ class HttpClient:
         headers: Optional[Dict[str, str]] = None,
         timeout: Optional[int] = None,
         verify: Optional[Union[bool, str]] = None,
+        allow_redirects: Optional[bool] = None,
     ) -> Optional[requests.Response]:
-        """GET request"""
+        """GET request
+
+        allow_redirects=False 时不跟随 3xx：带鉴权头的请求（如 X-api-key）若被
+        重定向，requests 跨域名重定向并不会剥离自定义头，可能把凭据发给第三方。
+        """
         full_url = f"{self._base_url}{url}" if self._base_url else url
         verify_ssl = verify if verify is not None else self._verify_ssl
+        follow = self._allow_redirects if allow_redirects is None else allow_redirects
         try:
             resp = self._session.get(
                 full_url,
@@ -73,7 +81,11 @@ class HttpClient:
                 headers=headers,
                 timeout=timeout or self._timeout,
                 verify=verify_ssl,
+                allow_redirects=follow,
             )
+            if 300 <= resp.status_code < 400:
+                log.warning(f"HTTP GET 3xx redirect ({resp.status_code}) refused: {url}")
+                return None
             resp.raise_for_status()
             return resp
         except requests.exceptions.RequestException as e:
@@ -154,9 +166,11 @@ llm_client = HttpClient(
 )
 
 # 同花顺官方金融数据服务 client（X-api-key 在 app.hithink 按次传入，避免 import 时序问题）
+# allow_redirects=False：鉴权请求禁止跟随 3xx，防自定义头跨域泄露凭据（对齐上游 2026-12-18 安全修复）
 hithink_client = HttpClient(
     base_url="https://fuyao.aicubes.cn",
     headers={**DEFAULT_HEADERS},
     timeout=15,
     max_retries=2,
+    allow_redirects=False,
 )

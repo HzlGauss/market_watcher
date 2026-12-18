@@ -11,7 +11,7 @@ description: 实时财经快讯 + 个股新闻 + 热门深度专题（东财/新
 
 ```bash
 # 实时快讯流：拉全球财经快讯，可按关键词过滤（东财/新浪 + 同花顺）
-py .claude/skills/akshare-news/flash_news.py [关键词] [条数]
+py .claude/skills/akshare-news/flash_news.py [关键词] [条数] [--tag 栏目]
 
 # 个股新闻：查某只股票的新闻（东财 + 同花顺分时）
 py .claude/skills/akshare-news/stock_news.py <代码> [名称]
@@ -24,7 +24,9 @@ py .claude/skills/akshare-news/topic_news.py [数量] [--important] [--all]
 
 ```bash
 py .claude/skills/akshare-news/flash_news.py 美联储 30      # 搜含「美联储」的最新快讯
-py .claude/skills/akshare-news/flash_news.py               # 无关键词 = 最新全局快讯
+py .claude/skills/akshare-news/flash_news.py               # 无关键词 = 最新全局快讯（同花顺默认 A股+公告+异动）
+py .claude/skills/akshare-news/flash_news.py --tag 异动     # 只看同花顺异动栏目
+py .claude/skills/akshare-news/flash_news.py --tag 公告,美股  # 多栏目（可 --tag 多次或逗号分隔）
 py .claude/skills/akshare-news/stock_news.py 600519 贵州茅台
 py .claude/skills/akshare-news/stock_news.py 000001 平安银行
 py .claude/skills/akshare-news/topic_news.py 10            # 最新 10 条深度专题
@@ -35,6 +37,7 @@ py .claude/skills/akshare-news/topic_news.py --important   # 只看重要专题
 
 - **关键词**（可选）：自然语言词，在标题/摘要/内容里做子串匹配过滤；缺省返回最新全局快讯。
 - **条数**（可选，默认 50）：最多显示的快讯条数。
+- **`--tag`**（flash_news，可选）：同花顺快讯栏目，支持中文名或 tag_id：`A股=21103`、`公告=34843`、`异动=21111`、`期货=33775`、`港股=21105`、`美股=21107`；默认 `A股+公告+异动`，可多次传或逗号分隔。
 - **代码**（必填，个股新闻）：6 位 A 股代码。
 - **名称**（可选，个股新闻）：仅用于展示标签，不影响查询。
 - **数量**（可选，topic_news 默认 10）：最多显示的专题条数（单页上限 10）。
@@ -76,6 +79,6 @@ py .claude/skills/akshare-news/topic_news.py --important   # 只看重要专题
 ## 注意事项
 
 - **依赖**：东财/新浪源 `pip install akshare`（无需 `MX_APIKEY`）；同花顺源需 `.env` 配置 `HITHINK_FINANCE_API_KEY`（可选，无 key 时对应段跳过/缺段）。
-- **同花顺快讯栏目 ID**：快讯栏目 `tag_id`（默认 `21103`）为同花顺资讯接口的栏目标识，默认值已验证可用；如需换栏目可用环境变量 `HITHINK_FLASH_TAG_ID` 覆盖。热门专题接口已改为 `cursor` 游标分页、不再接受 `tab_id`。
+- **同花顺快讯栏目 ID**：公开 6 个栏目 `21103`(A股) / `34843`(公告) / `21111`(异动) / `33775`(期货) / `21105`(港股) / `21107`(美股)；默认拉 A股+公告+异动（按 id 去重、时间倒序）。`--tag` 可指定栏目，环境变量 `HITHINK_FLASH_TAG_ID`（逗号分隔）可覆盖默认栏目。热门专题接口为 `cursor` 游标分页、不再接受 `tab_id`，且 `limit` 只约束普通条目（置顶额外返回）。
 - **与 news-search 的分工**：需要**研报评级 / 公告原文 / 机构观点 / 关联证券映射**时用 `news-search`（妙想）；需要**免费实时快讯 / 全球市场盘中消息 / 个股新闻 / 深度专题**时用本 skill。
 - **关键词过滤回退**：若关键词过滤后为空，脚本回退显示全部最新快讯（与 news-search 的窗口回退逻辑一致）。

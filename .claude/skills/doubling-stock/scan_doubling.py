@@ -8,7 +8,8 @@
 
 风险警示闸门（2026-12-17 新增，防 *ST/欺诈发行类漏网）：
   a) 名称用腾讯实时快照刷新（本地库 dim_symbol 名称会滞后，688130 改 *ST晶华 后仍显示旧名）
-  b) 同花顺公告(近365天)+分时新闻(20条) 关键词核验：命中 硬风险(立案/处罚/退市/欺诈发行…) 剔除并标 ⛔，
+  b) 同花顺公告(近365天，all + 重大事项 eq-f1002 双扫)+分时新闻(20条) 关键词核验：
+     命中 硬风险(立案/处罚/退市/欺诈发行…) 剔除并标 ⛔，
      命中 软风险(警示函/问询函/诉讼/会计差错…) 标 ⚠️
   c) 「转正」类强制标「转正核扣非」
   网络不可用/无 HITHINK_FINANCE_API_KEY 时自动降级为本地旧名并打警告；--no-verify 可显式跳过。
@@ -113,9 +114,15 @@ def check_risk(cand_tickers: list, name_map: dict):
             continue
         lines: list = []  # (text, is_notice)
         try:
-            notices = hithink.fetch_news_notice_list(t, limit=20, max_pages=1, since_days=365)
-            fetched_any = fetched_any or bool(notices)
-            for it in notices:
+            notice_map: dict = {}
+            # all 防漏 + 重大事项(eq-f1002) 单独扫：琐碎公告可能把历史风险公告挤出前 20 条窗口
+            for classify in ("all", "eq-f1002"):
+                for it in hithink.fetch_news_notice_list(
+                        t, limit=20, classify=classify, max_pages=1, since_days=365):
+                    key = str(it.get("seq") or it.get("title") or "")
+                    notice_map.setdefault(key, it)
+            fetched_any = fetched_any or bool(notice_map)
+            for it in notice_map.values():
                 lines.append((f"[公告] {str(it.get('date', ''))[:10]} {str(it.get('title', '')).strip()}", True))
         except Exception:
             pass
