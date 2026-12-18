@@ -56,7 +56,7 @@ py .claude/skills/intraday-signal/scan_position.py [数量]
 py .claude/skills/news-search/search_news.py <关键词> [小时]
 
 # Real-time financial flash news (实时财经快讯流：全球快讯，可按关键词过滤)
-py .claude/skills/akshare-news/flash_news.py [关键词] [条数]
+py .claude/skills/akshare-news/flash_news.py [关键词] [条数] [--tag 栏目]
 
 # Individual stock news (个股新闻：某只股票的东财+同花顺分时新闻)
 py .claude/skills/akshare-news/stock_news.py <代码> [名称]

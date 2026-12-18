@@ -87,23 +87,31 @@ def _fetch_topics(limit, important, fetch_all):
     return items or None
 
 
-def _render(items, limit):
-    """渲染专题条目为 (title, type, url, important, pinned, updated)。"""
+def _render(items, limit, include_all=False):
+    """渲染专题条目为 (title, type, url, important, pinned, updated)。
+
+    契约：limit 只约束普通条目，置顶条目（pinned_flag）额外返回、不计入名额。
+    故截断时置顶全部保留，普通条目最多 limit 条（include_all=True 时不截断）。
+    """
     rows = []
+    normal = 0
     for it in items:
         title = str(it.get("title") or "").strip()
         if not title:
             continue
+        pinned = it.get("pinned_flag")
+        if not include_all and not pinned:
+            if normal >= limit:
+                continue
+            normal += 1
         rows.append((
             title,
             str(it.get("type") or "").strip(),
             str(it.get("url") or "").strip(),
             it.get("important_flag"),
-            it.get("pinned_flag"),
+            pinned,
             it.get("source_updated_at"),
         ))
-        if len(rows) >= limit:
-            break
     return rows
 
 
@@ -114,7 +122,7 @@ def main():
         print("⚠️ 未获取到热门深度专题（未配置 HITHINK_FINANCE_API_KEY 或接口不可达）")
         return 1
 
-    rows = _render(items, len(items) if fetch_all else limit)
+    rows = _render(items, limit, include_all=fetch_all)
     print(f"=== 热门深度专题（同花顺，"
           f"{'重要' if important else '全部'}，共 {len(rows)} 条）===\n")
     for i, (title, typ, url, important_flag, pinned_flag, updated) in enumerate(rows, 1):

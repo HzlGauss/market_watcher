@@ -14,7 +14,8 @@
 数据源:
     - 主：妙想 fin_search（新闻/公告/研报，含评级/机构，需 .env 配 MX_APIKEY）
     - 兜底：akshare 东财个股新闻 stock_news_em（免费，需 pip install akshare）
-    - 补充：同花顺官方公告 news/notice/list（需 HITHINK_FINANCE_API_KEY，按标题去重并入）
+    - 补充：同花顺官方公告 news/notice/list + 公告解读 news/notice/detail
+      （需 HITHINK_FINANCE_API_KEY，按标题去重并入；最多 4 条公告附同花顺结构化解读要点，业绩类优先）
     判定：DeepSeek（LLMClient，需 DEEPSEEK_API_KEY）
 
 输出: 按信号强度排序的汇总表 + 每只票一句话判断，供 AI 转述给用户。
@@ -146,8 +147,49 @@ def _fetch_akshare_news(code):
     return items
 
 
+_TAG_RE = re.compile(r"<[^>]+>")
+_MAX_NOTICE_DETAIL_CALLS = 4  # 每只票最多查几条公告详情解读（控 API 调用量）
+_EARNINGS_HINTS = ("季度报告", "半年度报告", "年度报告", "业绩", "快报", "预告", "分红")
+
+
+def _clean_html(s):
+    """去 HTML 标签与常见实体，压成单行文本。"""
+    s = _TAG_RE.sub("", str(s or ""))
+    for k, v in (("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+                 ("&quot;", '"'), ("&#39;", "'")):
+        s = s.replace(k, v)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _notice_digest(hithink, seq, max_items=3, max_len=160):
+    """公告详情（news/notice/detail）里的同花顺结构化解读 → 一行要点。
+
+    返回空串表示无解读/调用失败（不影响公告标题本身并入）。
+    """
+    if not seq:
+        return ""
+    try:
+        data = hithink.fetch_news_notice_detail(str(seq)) or {}
+    except Exception:
+        return ""
+    summary = data.get("summary") or {}
+    parts = []
+    for it in (summary.get("items") or [])[:max_items]:
+        t = _clean_html(it.get("title")).rstrip("。；; ")
+        c = _clean_html(it.get("content")).rstrip("。；; ")
+        if t and c:
+            parts.append(f"{t}：{c}")
+        elif t or c:
+            parts.append(t or c)
+    if not parts:
+        return ""
+    rp = str(data.get("report_period") or "").strip()
+    prefix = f"同花顺解读({rp})：" if rp else "同花顺解读："
+    return (prefix + "；".join(parts))[:max_len]
+
+
 def _fetch_ths_notices(code, hours):
-    """同花顺官方公告列表（news/notice/list），按时间窗过滤，失败返回空列表。"""
+    """同花顺官方公告列表（news/notice/list + 详情解读），按时间窗过滤，失败返回空列表。"""
     try:
         from app import hithink
 
@@ -155,14 +197,23 @@ def _fetch_ths_notices(code, hours):
         rows = hithink.fetch_news_notice_list(code, limit=20, max_pages=2, since_days=days)
     except Exception:
         return []
+    rows = [r for r in rows if str(r.get("title") or "").strip()]
+    # 详情解读只查若干条：优先业绩/财报/分红类（同花顺解读主要覆盖财报类），再按时间补普通公告
+    ranked = sorted(
+        enumerate(rows),
+        key=lambda p: (0 if any(k in str(p[1].get("title") or "") for k in _EARNINGS_HINTS) else 1, p[0]),
+    )
+    digest_by_idx = {}
+    for idx, r in ranked[:_MAX_NOTICE_DETAIL_CALLS]:
+        d = _notice_digest(hithink, r.get("seq"))
+        if d:
+            digest_by_idx[idx] = d
     out = []
-    for r in rows:
+    for idx, r in enumerate(rows):
         title = str(r.get("title") or "").strip()
-        if not title:
-            continue
         out.append({
             "title": title,
-            "content": "",
+            "content": digest_by_idx.get(idx, ""),
             "date": str(r.get("date") or "").strip(),
             "source": "同花顺公告",
             "information_type": "ANNOUNCEMENT",
@@ -202,7 +253,8 @@ def _format_for_llm(name, items):
         meta_s = f"[{', '.join(meta)}]" if meta else ""
         lines.append(f"{i}. ({typ}) {it.get('title', '')}{meta_s}")
         if it.get("content"):
-            lines.append(f"   {str(it['content'])[:100]}")
+            clen = 160 if it.get("information_type") == "ANNOUNCEMENT" else 100
+            lines.append(f"   {str(it['content'])[:clen]}")
     return "\n".join(lines)
 
 
@@ -344,6 +396,8 @@ def main():
             for it in notices[:5]:
                 d = str(it.get("date") or "")[:10]
                 print(f"      📋 公告（{d}）{str(it.get('title', ''))[:46]}")
+                if it.get("content"):
+                    print(f"         {str(it['content'])[:88]}")
 
     # 判定失败的票，额外贴出原始资讯供人工判断
     failed = [r for r in results if r.get("_failed")]

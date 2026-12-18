@@ -2,16 +2,19 @@
 """实时财经快讯流（东财/新浪 AKShare + 同花顺快讯）。
 
 用法:
-    py .claude/skills/akshare-news/flash_news.py [关键词] [条数]
+    py .claude/skills/akshare-news/flash_news.py [关键词] [条数] [--tag 栏目]
 
 参数:
     关键词   自然语言词，在标题/摘要/内容里子串匹配过滤（可选，缺省返回最新全局快讯）
     条数     最多显示的快讯条数（可选，默认 50）
+    --tag    同花顺快讯栏目（可多次传或逗号分隔；支持中文名或 tag_id）：
+             A股=21103、公告=34843、异动=21111、期货=33775、港股=21105、美股=21107
+             （默认 A股+公告+异动；环境变量 HITHINK_FLASH_TAG_ID 可覆盖默认栏目）
 
 数据源:
     - 东财 stock_info_global_em：全球快讯约 200 条（标题/摘要/发布时间/链接）
     - 新浪 stock_info_global_sina：最新 20 条电报式快讯（时间/内容）
-    - 同花顺 news/flash/list：实时快讯（标题/摘要/栏目标签，tag_id=21103），需 HITHINK_FINANCE_API_KEY
+    - 同花顺 news/flash/list：实时快讯（标题/摘要/栏目标签），需 HITHINK_FINANCE_API_KEY
     前两者免费、实时，无需 MX_APIKEY，仅需 pip install akshare；同花顺源为可选补充。
 
 输出: 分三段——【东财全球快讯】（带链接可深挖）+【新浪快讯】（电报式最新）+【同花顺快讯】（栏目标签）。
@@ -47,24 +50,74 @@ try:
 except ImportError:
     pass
 
-# 同花顺快讯栏目 ID（快讯），由同花顺资讯接口提供，示例值已验证可用
-_HITHINK_FLASH_TAG_ID = int(os.environ.get("HITHINK_FLASH_TAG_ID", "21103"))
+# 同花顺快讯公开栏目（news/flash/list 契约列出的 6 个 tag_id）
+THS_FLASH_CHANNELS = {
+    21103: "A股",
+    34843: "公告",
+    21111: "异动",
+    33775: "期货",
+    21105: "港股",
+    21107: "美股",
+}
+# 默认拉 A股+公告+异动（公告/异动对盯盘与消息面扫描价值最高）
+DEFAULT_THS_TAGS = (21103, 34843, 21111)
 
 DEFAULT_LIMIT = 50
 
 
+def _resolve_ths_tags(raw_values=None) -> list[int]:
+    """把 --tag / 环境变量里的栏目（中文名或 tag_id，可逗号分隔）解析为 tag_id 列表。"""
+    if raw_values is None:
+        env_raw = os.environ.get("HITHINK_FLASH_TAG_ID", "")
+        raw_values = [env_raw] if env_raw else []
+    name_to_id = {name.lower(): tid for tid, name in THS_FLASH_CHANNELS.items()}
+    tags: list[int] = []
+    for raw in raw_values:
+        for part in str(raw).replace("，", ",").split(","):
+            p = part.strip()
+            if not p:
+                continue
+            if p.isdigit() and int(p) in THS_FLASH_CHANNELS:
+                tid = int(p)
+            elif p.lower() in name_to_id:
+                tid = name_to_id[p.lower()]
+            else:
+                options = "/".join(f"{n}={i}" for i, n in THS_FLASH_CHANNELS.items())
+                print(f"⚠️ 忽略未知同花顺快讯栏目: {p}（可选: {options}）")
+                continue
+            if tid not in tags:
+                tags.append(tid)
+    return tags or list(DEFAULT_THS_TAGS)
+
+
 def _parse_args(argv):
-    """解析命令行参数，返回 (keyword, limit)。数字参数当作条数，其余拼接为关键词。"""
+    """解析命令行参数，返回 (keyword, limit, tag_parts)。
+
+    --tag/-t 可重复或 --tag=xxx；数字参数当作条数；其余拼接为关键词。
+    """
     keyword_parts = []
     limit = DEFAULT_LIMIT
-    for a in argv:
-        a = a.strip()
-        if a.isdigit():
+    tag_parts: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i].strip()
+        if a in ("--tag", "-t"):
+            if i + 1 < len(argv):
+                tag_parts.append(argv[i + 1].strip())
+                i += 2
+                continue
+            print("⚠️ --tag 后缺少栏目名或 tag_id")
+            i += 1
+            continue
+        if a.startswith("--tag="):
+            tag_parts.append(a.split("=", 1)[1].strip())
+        elif a.isdigit():
             limit = max(1, int(a))
         elif a:
             keyword_parts.append(a)
+        i += 1
     keyword = " ".join(keyword_parts) if keyword_parts else None
-    return keyword, limit
+    return keyword, limit, tag_parts
 
 
 def _match(text, keyword):
@@ -147,14 +200,30 @@ def _render_sina(df, keyword, limit):
     return rows
 
 
-def _fetch_hithink_flash():
-    """拉同花顺实时快讯（tag_id=21103），失败返回 None。"""
+def _fetch_hithink_flash(tag_ids):
+    """拉同花顺实时快讯（多栏目合并，按 id 去重、时间倒序），全部失败返回 None。"""
     try:
         from app import hithink
-        return hithink.fetch_news_flash_list(_HITHINK_FLASH_TAG_ID, "0")
     except Exception as e:
-        print(f"⚠️ 同花顺快讯拉取失败: {e}")
+        print(f"⚠️ 加载同花顺客户端失败: {e}")
         return None
+    merged: dict = {}
+    got_any = False
+    for tid in tag_ids:
+        try:
+            items = hithink.fetch_news_flash_list(tid, "0") or []
+        except Exception as e:
+            print(f"⚠️ 同花顺快讯栏目 {tid} 拉取失败: {e}")
+            continue
+        if items:
+            got_any = True
+        for it in items:
+            key = str(it.get("id") or it.get("seq") or f"{tid}:{it.get('title', '')}")
+            if key not in merged:
+                merged[key] = it
+    if not got_any:
+        return None
+    return sorted(merged.values(), key=lambda it: int(it.get("create_time_ms") or 0), reverse=True)
 
 
 def _render_hithink_flash(items, keyword, limit):
@@ -173,7 +242,9 @@ def _render_hithink_flash(items, keyword, limit):
 
 
 def main():
-    keyword, limit = _parse_args(sys.argv[1:])
+    keyword, limit, tag_parts = _parse_args(sys.argv[1:])
+    tag_ids = _resolve_ths_tags(tag_parts if tag_parts else None)
+    channels_label = "、".join(THS_FLASH_CHANNELS.get(t, str(t)) for t in tag_ids)
     label = keyword or "全部"
     print(f"=== 实时财经快讯: {label}（最多 {limit} 条，数据源 东财/新浪/同花顺）===\n")
 
@@ -185,8 +256,8 @@ def main():
     sina_df = _fetch_sina() if _ak is not None else None
     sina_rows = _render_sina(sina_df, keyword, limit) if sina_df is not None else []
 
-    # 同花顺快讯（补充，栏目标签，需 HITHINK_FINANCE_API_KEY）
-    hithink_items = _fetch_hithink_flash()
+    # 同花顺快讯（补充，多栏目合并，需 HITHINK_FINANCE_API_KEY）
+    hithink_items = _fetch_hithink_flash(tag_ids)
     hithink_rows = _render_hithink_flash(hithink_items, keyword, limit) if hithink_items else []
 
     if _ak is None and not hithink_rows:
@@ -213,7 +284,7 @@ def main():
         print()
 
     if hithink_rows:
-        print(f"【同花顺快讯】{len(hithink_rows)} 条（栏目 tag_id={_HITHINK_FLASH_TAG_ID}）")
+        print(f"【同花顺快讯】{len(hithink_rows)} 条（栏目 {channels_label}）")
         for i, (ms, title, summary, tags, url) in enumerate(hithink_rows, 1):
             meta = "、".join(x for x in [tags, _fmt_ts_ms(ms)] if x)
             print(f"  {i}. {title}  [{meta}]")
