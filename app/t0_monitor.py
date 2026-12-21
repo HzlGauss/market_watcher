@@ -22,6 +22,11 @@ from .technical import calc_bollinger_squeeze
 from .technical import fetch_historical_kline
 from .http_client import serverchan_client
 from .regime import gate_position
+from .key_level_state import (
+    KeyLevelState,
+    apply_key_level_to_stage,
+    evaluate_key_level_state,
+)
 from .t0_factors import classify_axes, resonance_count as _resonance_count
 from .utils import log as watch_log
 from .intraday_top import (
@@ -130,9 +135,11 @@ class T0Signal:
 
 
 class PositionSignal:
-    """加减仓信号（基于日K周期阶段 detect_stage）"""
-    ACTION_ADD = 'add'      # 加仓
-    ACTION_REDUCE = 'reduce'  # 减仓
+    """加减仓信号（基于日K周期阶段 detect_stage + 关键位状态机修正）"""
+    ACTION_ADD = 'add'          # 加仓
+    ACTION_REDUCE = 'reduce'    # 减仓/卖出
+    ACTION_HOLD = 'hold'        # 继续持有 / 暂缓卖出（冲过关键位或支撑稳住）
+    ACTION_DEFER_ADD = 'defer_add'  # 暂缓加仓（没冲过 / 跌破支撑 / 等关键位确认）
 
     def __init__(self, code: str, name: str, action: str, stage: str,
                  confidence: int, reasons: list[str], price: float,
@@ -140,7 +147,11 @@ class PositionSignal:
                  suggested_low: float = 0.0, suggested_high: float = 0.0,
                  regime: str = "", vol_stagflation: str = "", vol_stagflation_count: int = 0,
                  vol_absorption: str = "", vol_absorption_count: int = 0,
-                 flow_path: str = ""):
+                 flow_path: str = "",
+                 key_level_state: str = "", key_level_label: str = "",
+                 key_level_detail: str = "", key_level_level: Optional[float] = None,
+                 key_level_stance: str = "", key_level_override: bool = False,
+                 action_label_override: str = ""):
         self.code = code
         self.name = name
         self.action = action
@@ -157,6 +168,14 @@ class PositionSignal:
         self.vol_absorption = vol_absorption            # 分时放量止跌汇总标签
         self.vol_absorption_count = vol_absorption_count  # 今日放量止跌 bar 数
         self.flow_path = flow_path              # 分时资金路径方向标签（偏空·冲高派发 等，可空）
+        # 关键位状态机（app/key_level_state.py）修正结果
+        self.key_level_state = key_level_state          # breakout / resistance_rejection / ...
+        self.key_level_label = key_level_label          # 中文标签
+        self.key_level_detail = key_level_detail        # 价位细节
+        self.key_level_level = key_level_level          # 关键位价格
+        self.key_level_stance = key_level_stance        # hold/reduce/add_or_defer_sell/sell_or_defer_add/wait/none
+        self.key_level_override = key_level_override    # 是否覆盖了阶段原始动作
+        self._action_label_override = action_label_override
         self.timestamp = time.time()
 
     def is_valid(self, max_age: float = 900) -> bool:
@@ -170,7 +189,13 @@ class PositionSignal:
 
     @property
     def action_label(self) -> str:
-        """醒目标签：右侧加仓 / 左侧埋伏 / 左侧接刀 / 减仓（按阶段区分风险）"""
+        """醒目标签：右侧加仓 / 左侧埋伏 / 左侧接刀 / 减仓 / 暂缓类（关键位驱动时可覆盖）"""
+        if self._action_label_override:
+            return self._action_label_override
+        if self.action == self.ACTION_HOLD:
+            return "🔵 继续持有/暂缓卖出"
+        if self.action == self.ACTION_DEFER_ADD:
+            return "🟠 暂缓加仓"
         if self.action == self.ACTION_REDUCE:
             return "🔴 减仓"
         if self.stage == "启动期":
@@ -591,11 +616,17 @@ def suggested_position_range(klines: List[KlineData], price: float, action: str)
 def evaluate_position_signal(item: WatchItem, quote: Quote,
                              daily_klines: Optional[List[KlineData]],
                              min_klines: Optional[List[KlineData]] = None) -> Optional[PositionSignal]:
-    """评估单个持仓的加减仓信号（基于日K周期阶段 detect_stage）。
+    """评估单个持仓的加减仓信号（基于日K周期阶段 detect_stage + 关键位状态机）。
 
     纯函数，供实时线程与 scan_position 批量扫描共用。
     可选传入 min_klines（5 分钟 K 线）做分时量价软提示——仅追加到 reasons，
-    不改变 stage/action/confidence（日K慢变量 + 分时快变量，时间尺度不同）。
+    不改变 action/confidence（日K慢变量 + 分时快变量，时间尺度不同）。
+
+    关键位状态机（app/key_level_state.py）在阶段动作之上做修正：
+      - 阶段 reduce + 冲过压力 / 支撑稳住 → hold（继续持有 / 暂缓卖出）
+      - 阶段 add + 压力受阻 / 跌破支撑 / 测试中 → defer_add（暂缓加仓）
+      - 阶段无动作（主升浪/震荡市）+ 压力受阻 / 跌破支撑 → reduce
+      - 阶段无动作（主升浪，非熊市）+ 支撑稳住 → add（回踩加仓）
     """
     price = quote.price or quote.pre_close or 0
     if price <= 0:
@@ -609,23 +640,45 @@ def evaluate_position_signal(item: WatchItem, quote: Quote,
         log.debug(f"加减仓阶段判定失败 {item.code}: {e}")
         return None
 
-    action = _STAGE_TO_ACTION.get(stage_result.stage)
+    base_action = _STAGE_TO_ACTION.get(stage_result.stage)
+    # 始终取 regime（即使阶段无动作，关键位派生信号也需要熊市门控）
+    gate = gate_position(item.code, stage_result.stage, base_action or "")
+    gate_note = ""
+    if base_action and not gate["ok"]:
+        log.info(f"regime 抑制 {item.code} {stage_result.stage}: {gate['note']}")
+        gate_note = f"阶段[{stage_result.stage}]信号被regime抑制：{gate['note']}"
+        base_action = None
+
+    # 关键位状态机：日K结构性关键位 → 状态/倾向 → 叠加到阶段动作
+    try:
+        kl_state = evaluate_key_level_state(daily_klines, price)
+    except Exception as e:
+        log.debug(f"关键位状态判定失败 {item.code}: {e}")
+        kl_state = KeyLevelState()
+        kl_state.valid = False
+    adj = apply_key_level_to_stage(
+        base_action, stage_result.stage, kl_state,
+        base_confidence=stage_result.confidence,
+        regime=gate.get("regime", ""),
+    )
+    action = adj.action
     if not action:
         return None
+    confidence = adj.confidence
 
-    # regime 门控：按该股所在板块广度（站上MA20占比）抑制反向信号（回测结论固化）
-    gate = gate_position(item.code, stage_result.stage, action)
-    if not gate["ok"]:
-        log.info(f"regime 抑制 {item.code} {stage_result.stage}: {gate['note']}")
-        return None
-
-    reasons = list(stage_result.reasons or [])
+    reasons = list(adj.notes) + list(stage_result.reasons or [])
+    if gate_note:
+        reasons.append(gate_note)
     # 左侧加仓信号补一句操作口径：区分「埋伏」与「接刀」，避免与 detect_stage 原文冲突
     if action == PositionSignal.ACTION_ADD:
         if stage_result.stage == "磨底期":
             reasons.insert(0, "左侧埋伏：缩量超卖抛压衰竭，分批、破位止损")
         elif stage_result.stage == "下跌期":
             reasons.insert(0, "左侧接刀：仍在下跌，仅轻仓试探、破位止损")
+
+    is_add_side = action in (PositionSignal.ACTION_ADD, PositionSignal.ACTION_DEFER_ADD)
+    is_reduce_side = action in (PositionSignal.ACTION_REDUCE, PositionSignal.ACTION_HOLD)
+    is_hold = action == PositionSignal.ACTION_HOLD
 
     # 分时量价软提示（仅作时机参考，不改阶段判定）
     vol_stagflation = "数据不足"
@@ -642,18 +695,24 @@ def evaluate_position_signal(item: WatchItem, quote: Quote,
         vol_absorption = vol_info.get("absorption", "数据不足")
         vol_absorption_count = vol_info.get("absorption_count", 0) or 0
         if vol_info.get("ok") and vol_info.get("vol_price", "").startswith("上涨缩量、下跌放量"):
-            if action == PositionSignal.ACTION_ADD:
+            if is_add_side:
                 reasons.append("分时量价背离：价涨缩量/下跌放量，诱多嫌疑，暂缓加仓等放量确认")
+            elif is_hold:
+                reasons.append("分时量价背离：价涨缩量/下跌放量，若关键位失守则减仓")
             else:
                 reasons.append("分时量价背离：价涨缩量/下跌放量，派发确认，减仓更坚决")
         if vol_info.get("ok") and vol_stagflation_count >= 2:
-            if action == PositionSignal.ACTION_ADD:
+            if is_add_side:
                 reasons.append("分时放量滞涨：放量却涨不动，上方抛压重，暂缓加仓等消化")
+            elif is_hold:
+                reasons.append("分时放量滞涨：放量却涨不动，上方抛压重，关注压力位能否突破")
             else:
                 reasons.append("分时放量滞涨：放量却涨不动，派发确认，减仓更坚决")
         if vol_info.get("ok") and vol_absorption_count >= 2:
-            if action == PositionSignal.ACTION_ADD:
+            if is_add_side:
                 reasons.append("分时放量止跌：放量却跌不动，下方承接，加仓可更积极")
+            elif is_hold:
+                reasons.append("分时放量止跌：放量却跌不动，下方承接")
             else:
                 reasons.append("分时放量止跌：下方承接、抛压被消化，暂缓减仓观察")
 
@@ -668,11 +727,18 @@ def evaluate_position_signal(item: WatchItem, quote: Quote,
             if _sig:
                 flow_path = f"{_sig[0]}·{_sig[1]}"
                 _detail = _sig[1]
-                if action == PositionSignal.ACTION_ADD:
+                if is_add_side:
                     if _sig[0] == "偏空":
                         reasons.append(f"分时资金路径偏空：{_detail}，暂缓加仓/等资金转正")
                     elif _sig[0] == "偏多":
                         reasons.append(f"分时资金路径偏多：{_detail}，加仓确认度提升")
+                    else:
+                        reasons.append(f"分时资金路径：{_detail}")
+                elif is_hold:
+                    if _sig[0] == "偏多":
+                        reasons.append(f"分时资金路径偏多：{_detail}，支撑企稳/暂缓卖出依据增强")
+                    elif _sig[0] == "偏空":
+                        reasons.append(f"分时资金路径偏空：{_detail}，若关键位失守应减仓")
                     else:
                         reasons.append(f"分时资金路径：{_detail}")
                 else:
@@ -685,20 +751,66 @@ def evaluate_position_signal(item: WatchItem, quote: Quote,
     except Exception:
         pass
 
-    # 建议挂单区间：加仓=支撑上方低吸、减仓=压力下方高抛（复用日K支撑压力位）
-    suggested = suggested_position_price(daily_klines, price, action)
-    suggested_low, suggested_high = suggested_position_range(daily_klines, price, action)
+    # 建议挂单区间：仅 add/reduce 给执行挂单价；hold/defer_add 为暂缓类，靠 reasons 里的触发价
+    if action in (PositionSignal.ACTION_ADD, PositionSignal.ACTION_REDUCE):
+        suggested = suggested_position_price(daily_klines, price, action)
+        suggested_low, suggested_high = suggested_position_range(daily_klines, price, action)
+    else:
+        suggested = 0.0
+        suggested_low = suggested_high = 0.0
 
     return PositionSignal(
         code=item.code, name=item.name, action=action,
-        stage=stage_result.stage, confidence=stage_result.confidence,
+        stage=stage_result.stage, confidence=confidence,
         reasons=reasons, price=price, suggested_price=suggested,
         suggested_low=suggested_low, suggested_high=suggested_high,
-        regime=gate["regime"],
+        regime=gate.get("regime", ""),
         vol_stagflation=vol_stagflation, vol_stagflation_count=vol_stagflation_count,
         vol_absorption=vol_absorption, vol_absorption_count=vol_absorption_count,
         flow_path=flow_path,
+        key_level_state=kl_state.state if kl_state.valid else "",
+        key_level_label=kl_state.label if kl_state.valid else "",
+        key_level_detail=kl_state.detail if kl_state.valid else "",
+        key_level_level=kl_state.level if kl_state.valid else None,
+        key_level_stance=kl_state.stance if kl_state.valid else "",
+        key_level_override=adj.override,
+        action_label_override=adj.label_override,
     )
+
+
+def group_position_signals(signals: list[PositionSignal]):
+    """按动作分组（每组按置信度降序）：返回 [(action, 标题, [PositionSignal])]。
+
+    供盯盘线程打印/推送与 scan_position 批量扫描共用，保证分组口径一致。
+    """
+    def _sorted(action: str) -> list[PositionSignal]:
+        out = [s for s in signals if s.action == action]
+        out.sort(key=lambda s: s.confidence, reverse=True)
+        return out
+
+    return [
+        (PositionSignal.ACTION_ADD, "🟢 加仓", _sorted(PositionSignal.ACTION_ADD)),
+        (PositionSignal.ACTION_REDUCE, "🔴 减仓", _sorted(PositionSignal.ACTION_REDUCE)),
+        (PositionSignal.ACTION_HOLD, "🔵 继续持有/暂缓卖出", _sorted(PositionSignal.ACTION_HOLD)),
+        (PositionSignal.ACTION_DEFER_ADD, "🟠 暂缓加仓", _sorted(PositionSignal.ACTION_DEFER_ADD)),
+    ]
+
+
+def position_suggest_text(s: PositionSignal, *, bold: bool = False) -> str:
+    """add/reduce 的执行挂单提示；hold/defer_add 为暂缓类，不给挂单价（触发价写在 reasons）。"""
+    if s.action not in (PositionSignal.ACTION_ADD, PositionSignal.ACTION_REDUCE):
+        return ""
+    side = "加仓" if s.action == PositionSignal.ACTION_ADD else "减仓"
+    if s.suggested_high > s.suggested_low > 0 and (s.suggested_high - s.suggested_low) >= 0.005:
+        rng = f"{s.suggested_low:.2f}~{s.suggested_high:.2f}"
+        if bold:
+            return f"｜建议{side}挂单区间 **{rng}**"
+        return f"  建议{side}挂单区间 {rng}"
+    if s.suggested_price > 0:
+        if bold:
+            return f"｜建议{side}挂单价 **{s.suggested_price:.2f}**"
+        return f"  建议{side}挂单价 {s.suggested_price:.2f}"
+    return ""
 
 
 class T0MonitorThread(threading.Thread):
@@ -1860,70 +1972,62 @@ class T0MonitorThread(threading.Thread):
             self._push_position_signals(new_signals)
 
     def _print_position_signals(self, signals: list[PositionSignal]):
-        """打印加减仓信号（醒目排版）"""
+        """打印加减仓/关键位信号（醒目排版）"""
         now_str = datetime.now().strftime("%H:%M:%S")
-        adds = [s for s in signals if s.action == PositionSignal.ACTION_ADD]
-        reduces = [s for s in signals if s.action == PositionSignal.ACTION_REDUCE]
-        # 按置信度降序，高的在前
-        adds.sort(key=lambda s: s.confidence, reverse=True)
-        reduces.sort(key=lambda s: s.confidence, reverse=True)
+        groups = group_position_signals(signals)
+        counts = {a: len(g) for a, _label, g in groups}
 
         print(f"\n{'='*75}")
-        print(f"  🚨 加减仓信号汇总（{now_str}）[日K周期阶段]")
+        print(f"  🚨 加减仓/关键位信号汇总（{now_str}）[日K周期阶段+关键位]")
         print(f"{'='*75}")
-        for s in adds + reduces:
-            reasons = "；".join(s.reasons)
-            side = "加仓" if s.action == PositionSignal.ACTION_ADD else "减仓"
-            if s.suggested_high > s.suggested_low > 0 and (s.suggested_high - s.suggested_low) >= 0.005:
-                sugg = f"  建议{side}挂单区间 {s.suggested_low:.2f}~{s.suggested_high:.2f}"
-            elif s.suggested_price > 0:
-                sugg = f"  建议{side}挂单价 {s.suggested_price:.2f}"
-            else:
-                sugg = ""
-            print(f"  {s.action_label}  {s.name}({s.code})  现价 {s.price:.2f}  "
-                  f"阶段[{s.stage}] 置信{s.confidence_label}({s.confidence}%){sugg}")
-            if reasons:
-                print(f"      └─ {reasons}")
+        for _action, _label, group in groups:
+            for s in group:
+                reasons = "；".join(s.reasons)
+                sugg = position_suggest_text(s)
+                kl_tag = f" 关键位[{s.key_level_label}]" if s.key_level_label else ""
+                print(f"  {s.action_label}  {s.name}({s.code})  现价 {s.price:.2f}  "
+                      f"阶段[{s.stage}]{kl_tag} 置信{s.confidence_label}({s.confidence}%){sugg}")
+                if reasons:
+                    print(f"      └─ {reasons}")
         print(f"{'='*75}\n")
-        log.info(f"加减仓信号汇总: {len(adds)}加仓, {len(reduces)}减仓")
+        log.info("加减仓/关键位信号汇总: "
+                 f"{counts.get(PositionSignal.ACTION_ADD, 0)}加仓, "
+                 f"{counts.get(PositionSignal.ACTION_REDUCE, 0)}减仓, "
+                 f"{counts.get(PositionSignal.ACTION_HOLD, 0)}暂缓卖出, "
+                 f"{counts.get(PositionSignal.ACTION_DEFER_ADD, 0)}暂缓加仓")
 
     def _push_position_signals(self, signals: list[PositionSignal]):
-        """推送加减仓信号到微信（醒目标题 + markdown 正文）"""
+        """推送加减仓/关键位信号到微信（醒目标题 + markdown 正文）"""
         sendkey = os.environ.get("SCT_SENDKEY")
         if not sendkey:
             log.debug("未配置 SCT_SENDKEY，跳过加减仓推送")
             return
 
-        adds = [s for s in signals if s.action == PositionSignal.ACTION_ADD]
-        reduces = [s for s in signals if s.action == PositionSignal.ACTION_REDUCE]
-        # 按置信度降序，高的在前
-        adds.sort(key=lambda s: s.confidence, reverse=True)
-        reduces.sort(key=lambda s: s.confidence, reverse=True)
+        groups = group_position_signals(signals)
         now_str = datetime.now().strftime("%m-%d %H:%M")
 
         parts = []
-        if adds:
-            parts.append(f"🟢加仓{len(adds)}")
-        if reduces:
-            parts.append(f"🔴减仓{len(reduces)}")
-        title = f"🚨加减仓信号 {' '.join(parts)} | {now_str}"
+        for action, _label, group in groups:
+            if not group:
+                continue
+            emoji = {PositionSignal.ACTION_ADD: "🟢加仓",
+                     PositionSignal.ACTION_REDUCE: "🔴减仓",
+                     PositionSignal.ACTION_HOLD: "🔵暂缓卖",
+                     PositionSignal.ACTION_DEFER_ADD: "🟠暂缓加"}.get(action, action)
+            parts.append(f"{emoji}{len(group)}")
+        title = f"🚨加减仓/关键位信号 {' '.join(parts)} | {now_str}"
 
-        lines = ["# 🚨 加减仓信号（日K周期阶段）\n", f"扫描时间: {now_str}\n"]
-        for label, group in (("🟢 加仓", adds), ("🔴 减仓", reduces)):
+        lines = ["# 🚨 加减仓/关键位信号（日K周期阶段+关键位）\n", f"扫描时间: {now_str}\n"]
+        for action, label, group in groups:
             if not group:
                 continue
             lines.append(f"## {label}\n")
             for s in group:
                 reasons = "；".join(s.reasons)
-                side = "加仓" if s.action == PositionSignal.ACTION_ADD else "减仓"
-                if s.suggested_high > s.suggested_low > 0 and (s.suggested_high - s.suggested_low) >= 0.005:
-                    sugg = f"｜建议{side}挂单区间 **{s.suggested_low:.2f}~{s.suggested_high:.2f}**"
-                elif s.suggested_price > 0:
-                    sugg = f"｜建议{side}挂单价 **{s.suggested_price:.2f}**"
-                else:
-                    sugg = ""
+                sugg = position_suggest_text(s, bold=True)
+                kl_tag = f"｜关键位 **{s.key_level_label}**" if s.key_level_label else ""
                 lines.append(f"- {s.action_label} **{s.name}({s.code})**  现价 {s.price:.2f}｜"
-                             f"阶段 **{s.stage}**｜置信 {s.confidence_label}({s.confidence}%){sugg}")
+                             f"阶段 **{s.stage}**{kl_tag}｜置信 {s.confidence_label}({s.confidence}%){sugg}")
                 if reasons:
                     lines.append(f"  > {reasons}")
             lines.append("")
@@ -1935,7 +2039,7 @@ class T0MonitorThread(threading.Thread):
             url = f"/{sendkey}.send"
             resp = serverchan_client.post(url, data={"title": title, "desp": content})
             if resp and resp.status_code == 200 and resp.json().get("code") == 0:
-                log.info(f"加减仓信号推送成功: {len(signals)}个信号")
+                log.info(f"加减仓/关键位信号推送成功: {len(signals)}个信号")
             else:
                 log.warning("加减仓信号推送失败")
         except Exception as e:

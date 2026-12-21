@@ -295,7 +295,8 @@ DataFetcherThread ──(writes)──▶ SharedDataPool ◀──(reads)──�
 | `app/reporter.py` | Morning/midday/evening report generation via LLM, with dragon-tiger board analysis and holdings P&L. Outputs Markdown reports. |
 | `app/presenter.py` | ANSI-colored console output, Markdown briefs to `monitoring_briefs/`, key level tables |
 | `app/notifier.py` | ServerChan WeChat push + native desktop notifications (Win32 `Shell_NotifyIconW` / macOS `osascript`) |
-| `app/t0_monitor.py` | `T0MonitorThread` — monitors support/resistance for T+0 (intraday swing) signal generation |
+| `app/t0_monitor.py` | `T0MonitorThread` — monitors support/resistance for T+0 (intraday swing) signal generation. 另含日K加减仓信号 `evaluate_position_signal`（阶段 `detect_stage` + 关键位状态机修正：`hold`/`defer_add` 暂缓类动作） |
+| `app/key_level_state.py` | 关键位状态机：`evaluate_key_level_state()` 把「冲过/没冲过压力、稳住/没稳住支撑、测试中/区间震荡」判成状态；`apply_key_level_to_stage()` 叠加到阶段动作（冲过→继续持有、压力受阻→减仓、支撑稳住→加仓/暂缓卖出、跌破支撑→卖出/暂缓加仓）。阈值用 ATR 缓冲 + 最近 3 根 K 线新鲜度，排除成交密集区 |
 | `app/dragon_tiger.py` | Dragon-tiger board analysis via AKShare: institutional flow, hot money tracking, sector flow |
 | `app/fund_analyzer.py` | Active fund analysis: ratings, style drift detection, manager review (via East Money Miaoxiang API) |
 | `app/broker_api.py` | Auto-update holdings from broker account (东方财富) |

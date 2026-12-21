@@ -46,7 +46,8 @@ _TYPE_ALIASES = {
     "分时资金形态": "分时资金形态", "形态": "分时资金形态", "派发": "分时资金形态",
 }
 
-_DIR_LABEL = {"bull": "▲ 偏多", "bear": "▼ 偏空"}
+_DIR_LABEL = {"bull": "▲ 偏多", "bear": "▼ 偏空",
+              "hold": "⏸ 暂缓卖出", "defer_add": "⏸ 暂缓加仓"}
 
 
 def _money(v) -> str:
@@ -153,18 +154,23 @@ def main() -> int:
 
     # 汇总
     by_cat: dict[str, int] = {}
-    bull = bear = 0
+    bull = bear = defer = 0
     for r in rows:
         by_cat[r.get("category", "其他")] = by_cat.get(r.get("category", "其他"), 0) + 1
-        if r.get("direction") == "bull":
+        direction = r.get("direction")
+        if direction == "bull":
             bull += 1
-        elif r.get("direction") == "bear":
+        elif direction == "bear":
             bear += 1
+        elif direction in ("hold", "defer_add"):
+            defer += 1
 
     scope = f"{start.isoformat()} ~ {end.isoformat()}" if days > 1 else end.isoformat()
     print(f"\n盘中信号日志  {scope}  （共 {len(rows)} 条，显示 {len(shown)} 条）")
-    print("类别: " + " · ".join(f"{k} {v}" for k, v in sorted(by_cat.items()))
-          + f"    方向: 偏多 {bull} / 偏空 {bear}")
+    dir_line = f"    方向: 偏多 {bull} / 偏空 {bear}"
+    if defer:
+        dir_line += f" / 暂缓 {defer}"
+    print("类别: " + " · ".join(f"{k} {v}" for k, v in sorted(by_cat.items())) + dir_line)
     print("─" * 78)
 
     multi_day = days > 1

@@ -357,14 +357,29 @@ def _bottom_groups():
     ] + _flow_groups()
 
 
+_KEY_LEVEL_STATES = [
+    "breakout", "breakout_retest", "breakout_pending",
+    "resistance_rejection", "testing_resistance",
+    "support_hold", "support_breakdown", "breakdown_pending", "testing_support",
+    "conflict", "neutral", "—",
+]
+
+
 def _alert_groups():
     return [
         ("提醒类别", lambda r: r.get("category") or "—",
          ["资金流转向", "峰谷折返", "量价背离", "加减仓", "分时资金形态"]),
-        ("方向", lambda r: {"bull": "看多", "bear": "看空"}.get(r.get("direction") or "", "—"),
-         ["看多", "看空"]),
+        ("方向", lambda r: {"bull": "看多", "bear": "看空",
+                            "hold": "暂缓卖出", "defer_add": "暂缓加仓"}.get(
+                                r.get("direction") or "", "—"),
+         ["看多", "看空", "暂缓卖出", "暂缓加仓"]),
         ("加减仓动作", lambda r: (r.get("extra") or {}).get("action") or "—",
-         ["add", "reduce", "—"]),
+         ["add", "reduce", "hold", "defer_add", "—"]),
+        ("关键位状态", lambda r: (r.get("extra") or {}).get("key_level_state") or "—",
+         _KEY_LEVEL_STATES),
+        ("关键位修正", lambda r: ("是" if (r.get("extra") or {}).get("key_level_override") else "否")
+         if (r.get("extra") or {}).get("key_level_state") else "—",
+         ["是", "否", "—"]),
         ("技术阶段", lambda r: (r.get("extra") or {}).get("stage") or "—",
          ["下跌期", "磨底期", "上涨期", "—"]),
         ("置信度", lambda r: _conf_bucket((r.get("extra") or {}).get("confidence")),

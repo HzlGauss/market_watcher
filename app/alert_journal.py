@@ -273,22 +273,43 @@ def record_flow_path_alerts(codes, quote_map: Optional[dict] = None,
 
 
 def record_position_signals(signals, dedup_sec: float = 1800.0) -> int:
-    """把加减仓信号（PositionSignal）落库。返回实际写入条数。"""
+    """把加减仓信号（PositionSignal）落库。返回实际写入条数。
+
+    direction 映射：add→bull / reduce→bear / hold→hold（继续持有·暂缓卖出）/
+    defer_add→defer_add（暂缓加仓）；后两者不是方向性买卖信号，不进统一回测的方向胜率。
+    """
     written = 0
+    _DIR = {
+        "add": "bull",
+        "reduce": "bear",
+        "hold": "hold",
+        "defer_add": "defer_add",
+    }
+    _SIDE = {
+        "add": "加仓",
+        "reduce": "减仓",
+        "hold": "暂缓卖出",
+        "defer_add": "暂缓加仓",
+    }
     for s in signals or []:
-        is_add = getattr(s, "action", "") == "add"
-        direction = "bull" if is_add else "bear"
-        side = "加仓" if is_add else "减仓"
+        action = getattr(s, "action", "") or "reduce"
+        direction = _DIR.get(action, "bear")
+        side = _SIDE.get(action, "减仓")
+        kl_state = getattr(s, "key_level_state", "") or ""
+        kl_label = getattr(s, "key_level_label", "") or ""
         parts = [f"{getattr(s, 'action_label', side)}  阶段[{getattr(s, 'stage', '')}]",
                  f"现价 {float(getattr(s, 'price', 0) or 0):.2f}",
                  f"置信{getattr(s, 'confidence_label', '')}({getattr(s, 'confidence', '')}%)"]
+        if kl_label:
+            parts.append(f"关键位[{kl_label}]")
         low = getattr(s, "suggested_low", 0) or 0
         high = getattr(s, "suggested_high", 0) or 0
         sugg = getattr(s, "suggested_price", 0) or 0
-        if high > low > 0:
-            parts.append(f"建议{side}挂单区间 {low:.2f}~{high:.2f}")
-        elif sugg > 0:
-            parts.append(f"建议{side}挂单价 {sugg:.2f}")
+        if action in ("add", "reduce"):
+            if high > low > 0:
+                parts.append(f"建议{side}挂单区间 {low:.2f}~{high:.2f}")
+            elif sugg > 0:
+                parts.append(f"建议{side}挂单价 {sugg:.2f}")
         reasons = getattr(s, "reasons", None) or []
         if reasons:
             parts.append("；".join(str(r) for r in reasons[:3]))
@@ -300,13 +321,18 @@ def record_position_signals(signals, dedup_sec: float = 1800.0) -> int:
             "  ".join(parts),
             price=getattr(s, "price", None),
             extra={
-                "action": getattr(s, "action", ""),
+                "action": action,
                 "stage": getattr(s, "stage", ""),
                 "confidence": getattr(s, "confidence", None),
                 "suggested_price": sugg,
                 "suggested_low": low,
                 "suggested_high": high,
                 "regime": getattr(s, "regime", ""),
+                "key_level_state": kl_state,
+                "key_level_label": kl_label,
+                "key_level_level": getattr(s, "key_level_level", None),
+                "key_level_stance": getattr(s, "key_level_stance", ""),
+                "key_level_override": getattr(s, "key_level_override", False),
             },
             dedup_sec=dedup_sec,
         )
