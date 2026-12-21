@@ -45,7 +45,11 @@ from app.models import WatchItem
 from app.helpers import _detect_market
 from app.data_fetcher import fetch_quotes
 from app.technical import fetch_historical_kline
-from app.t0_monitor import evaluate_position_signal, PositionSignal
+from app.t0_monitor import (
+    evaluate_position_signal,
+    group_position_signals,
+    position_suggest_text,
+)
 
 
 def _is_etf(code: str) -> bool:
@@ -157,49 +161,27 @@ def main():
         print("  ⚠️ 当前无加减仓信号（持仓均处于主升浪/震荡，或日K数据不足）")
         return 0
 
-    adds = [s for s in signals if s.action == PositionSignal.ACTION_ADD]
-    reduces = [s for s in signals if s.action == PositionSignal.ACTION_REDUCE]
-    adds.sort(key=lambda s: s.confidence, reverse=True)
-    reduces.sort(key=lambda s: s.confidence, reverse=True)
-
-    if adds:
-        shown = adds if limit is None else adds[:limit]
+    for action, label, group in group_position_signals(signals):
+        if not group:
+            continue
+        shown = group if limit is None else group[:limit]
         print()
-        print(f"  ── 🟢 加仓信号（{len(adds)} 只，按置信度降序）──")
+        print(f"  ── {label}（{len(group)} 只，按置信度降序）──")
         for s in shown:
-            if s.suggested_high > s.suggested_low > 0 and (s.suggested_high - s.suggested_low) >= 0.005:
-                sugg = f"｜加仓挂单区间 {s.suggested_low:.2f}~{s.suggested_high:.2f}"
-            elif s.suggested_price > 0:
-                sugg = f"｜加仓挂单价 {s.suggested_price:.2f}"
-            else:
-                sugg = ""
+            sugg = position_suggest_text(s).replace("  ", "｜", 1).rstrip()
             reg = f" [{s.regime}]" if getattr(s, "regime", "") else ""
+            kl_tag = f" 关键位[{s.key_level_label}]" if getattr(s, "key_level_label", "") else ""
             print(f"  {s.action_label}  {s.name}({s.code})  现价 {s.price:.2f}  "
-                  f"阶段[{s.stage}]{reg} 置信{s.confidence_label}({s.confidence}%){sugg}{_stag_badge(s)}")
-            if s.reasons:
-                print(f"      └─ {'；'.join(s.reasons)}")
-
-    if reduces:
-        shown = reduces if limit is None else reduces[:limit]
-        print()
-        print(f"  ── 🔴 减仓信号（{len(reduces)} 只，按置信度降序）──")
-        for s in shown:
-            if s.suggested_high > s.suggested_low > 0 and (s.suggested_high - s.suggested_low) >= 0.005:
-                sugg = f"｜减仓挂单区间 {s.suggested_low:.2f}~{s.suggested_high:.2f}"
-            elif s.suggested_price > 0:
-                sugg = f"｜减仓挂单价 {s.suggested_price:.2f}"
-            else:
-                sugg = ""
-            reg = f" [{s.regime}]" if getattr(s, "regime", "") else ""
-            print(f"  {s.action_label}  {s.name}({s.code})  现价 {s.price:.2f}  "
-                  f"阶段[{s.stage}]{reg} 置信{s.confidence_label}({s.confidence}%){sugg}{_stag_badge(s)}")
+                  f"阶段[{s.stage}]{reg}{kl_tag} 置信{s.confidence_label}({s.confidence}%){sugg}{_stag_badge(s)}")
             if s.reasons:
                 print(f"      └─ {'；'.join(s.reasons)}")
 
     print()
     print("  说明:")
     print("    - 阶段映射：启动期/磨底期/下跌期=加仓（右侧/左侧埋伏/左侧接刀），赶顶期/派发期=减仓")
-    print("    - 置信度 = detect_stage 阶段判定置信；挂单区间=加仓支撑上方低吸、减仓压力下方高抛")
+    print("    - 关键位修正：冲过压力/支撑稳住→继续持有或暂缓卖出；压力受阻/跌破支撑/测试中→暂缓加仓或减仓")
+    print("    - 置信度 = detect_stage 阶段判定置信（关键位一致 +5、冲突改暂缓并降档）")
+    print("    - 挂单区间仅 add/reduce 给出；hold/defer_add 为暂缓类，触发价见 reasons")
     print("    - 分时放量滞涨 = 单根 5 分钟 bar 放量却涨不动；≥2 根时加仓暂缓/减仓更坚决（见 reasons）")
     print("    - 分时放量止跌 = 单根 5 分钟 bar 放量却跌不动；≥2 根时加仓可更积极/减仓暂缓（见 reasons）")
     print("    - 日K级慢变量，盘中/盘后均可运行；是否操作由 AI 依据 SKILL.md 框架生成")

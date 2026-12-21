@@ -43,7 +43,7 @@ py .claude/skills/intraday-alerts/query_intraday_alerts.py --days 5 --latest
 - 日志文件：`state/intraday_alerts.jsonl`，**append-only 按天累积**，每行一个事件。
 - 写入模块：`app/alert_journal.py`；盯盘主循环、T0 监控线程、scan_position 批量扫描共用。
 - **同类节流**：同一 `(代码, 类别, 方向)` 在 300 秒内（加减仓 1800 秒）只记一次，避免同一信号每轮扫描刷屏；因此日志是「信号首次出现」的时间线，不是逐轮快照。
-- 字段：`event_ts` / `date` / `time` / `code` / `name` / `category` / `direction`（bull/bear/neutral）/ `message` / `price` / `change_pct` / `main_net` / `main_pct` / `amount` / `extra`（加减仓含阶段、置信度、挂单区间、regime；分时资金形态含 peak_giveback/trough_recovery/tail_delta/last30_delta/turns）。
+- 字段：`event_ts` / `date` / `time` / `code` / `name` / `category` / `direction`（bull/bear/hold/defer_add/neutral；加减仓类 add→bull、reduce→bear、hold→hold 表示继续持有/暂缓卖出、defer_add→defer_add 表示暂缓加仓）/ `message` / `price` / `change_pct` / `main_net` / `main_pct` / `amount` / `extra`（加减仓含阶段、置信度、挂单区间、regime、key_level_state/key_level_label/key_level_level/key_level_stance/key_level_override；分时资金形态含 peak_giveback/trough_recovery/tail_delta/last30_delta/turns）。
 
 ## 注意事项
 
