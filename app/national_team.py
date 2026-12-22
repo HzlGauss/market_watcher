@@ -342,7 +342,8 @@ class NationalTeamMonitorThread(threading.Thread):
             return None
 
     def _log_events(self, signals: list[dict]) -> None:
-        """把命中事件追加到 state/national_team_events.jsonl（供盘后份额交叉验证）。"""
+        """把命中事件追加到 state/national_team_events.jsonl（供盘后份额交叉验证），
+        并同步写入盘中信号日志 state/intraday_alerts.jsonl（category=宽基放量）。"""
         try:
             state_dir = Path(__file__).resolve().parent.parent / "state"
             state_dir.mkdir(parents=True, exist_ok=True)
@@ -353,6 +354,44 @@ class NationalTeamMonitorThread(threading.Thread):
                     f.write(json.dumps({**s, "fired_at": stamp}, ensure_ascii=False) + "\n")
         except Exception as e:
             log.warning(f"写国家队事件日志失败: {e}")
+        self._record_journal(signals)
+
+    def _record_journal(self, signals: list[dict]) -> None:
+        """同步写盘中信号日志（供 intraday-alerts skill 回查，微信推送额度用光时也不丢）。"""
+        try:
+            from . import alert_journal
+        except Exception as e:
+            log.warning(f"加载盘中信号日志模块失败: {e}")
+            return
+        for s in signals:
+            try:
+                alert_journal.record(
+                    s.get("code", ""),
+                    s.get("name", ""),
+                    "宽基放量",
+                    "bull",
+                    (
+                        f"宽基ETF放量 {s['vol_ratio']:.0f}x 单bar {s['bar_ret']:+.2f}% "
+                        f"累计 {s['cum_ret']:+.2f}%；{s['idx_name']}同期量比 "
+                        f"{s['idx_vol_ratio']:.1f}x（指数未放量→ETF独买）"
+                    ),
+                    price=s.get("close"),
+                    change_pct=s.get("cum_ret"),
+                    extra={
+                        "bar_ts": s.get("ts"),
+                        "vol_ratio": round(s.get("vol_ratio", 0), 2),
+                        "bar_ret": round(s.get("bar_ret", 0), 3),
+                        "cum_ret": round(s.get("cum_ret", 0), 3),
+                        "idx_code": s.get("idx_code"),
+                        "idx_name": s.get("idx_name"),
+                        "idx_vol_ratio": round(s.get("idx_vol_ratio", 0), 2),
+                        "idx_bar_ret": round(s.get("idx_bar_ret", 0), 3),
+                    },
+                    # 线程自身已有 30 分钟/只冷却，这里不再节流（同一轮多只 ETF 互不冲突）
+                    dedup_sec=0,
+                )
+            except Exception as e:
+                log.warning(f"写宽基放量到盘中信号日志失败 {s.get('code', '')}: {e}")
 
     def _push(self, signals: list[dict]) -> None:
         """推送到微信（Server酱）。标题硬截断到 32 字，正文用 markdown。"""
