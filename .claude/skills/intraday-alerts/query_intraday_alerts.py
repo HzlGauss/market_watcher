@@ -7,9 +7,10 @@
   - 量价背离（拉升出货 / 打压吸筹）
   - 加减仓（日K周期阶段信号）
   - 分时资金形态（冲高派发 / 翻正回流 / 尾盘回流未翻正）
+  - 宽基放量（国家队/大资金宽基 ETF 放量异动，指数同期未放量 = ETF独买）
 
 数据由 app/alert_journal.py 写入；盯盘循环、T0MonitorThread 的加减仓扫描、
-scan_position.py 批量扫描都会落库（同类同向信号有节流，不会刷屏）。
+scan_position.py 批量扫描、国家队监控线程都会落库（同类同向信号有节流，不会刷屏）。
 
 用法:
     py .claude/skills/intraday-alerts/query_intraday_alerts.py
@@ -44,6 +45,7 @@ _TYPE_ALIASES = {
     "量价背离": "量价背离", "背离": "量价背离", "出货": "量价背离", "吸筹": "量价背离",
     "加减仓": "加减仓", "仓位": "加减仓", "加仓": "加减仓", "减仓": "加减仓",
     "分时资金形态": "分时资金形态", "形态": "分时资金形态", "派发": "分时资金形态",
+    "宽基放量": "宽基放量", "宽基": "宽基放量", "国家队": "宽基放量", "放量": "宽基放量",
 }
 
 _DIR_LABEL = {"bull": "▲ 偏多", "bear": "▼ 偏空",
@@ -108,7 +110,7 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument("keyword", nargs="?", default="", help="代码或名称关键字（如 600519 / 茅台）")
-    p.add_argument("--type", default="", help="类别过滤：转向/峰谷/背离/加减仓")
+    p.add_argument("--type", default="", help="类别过滤：转向/峰谷/背离/加减仓/形态/宽基")
     p.add_argument("--date", default="", help="指定日期 YYYY-MM-DD（默认今天）")
     p.add_argument("--days", type=int, default=1, help="截至 --date 的最近 N 天（默认 1）")
     p.add_argument("--limit", type=int, default=100, help="最多显示条数（默认 100）")

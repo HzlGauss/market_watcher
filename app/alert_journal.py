@@ -6,6 +6,8 @@
 - 峰谷折返（自日内高点回落 / 低点回流）
 - 量价背离（拉升出货 / 打压吸筹）
 - 加减仓（日K周期阶段信号，盯盘线程与 scan_position 共用）
+- 分时资金形态（1 分钟资金流路径形态）
+- 宽基放量（国家队/大资金宽基 ETF 放量异动，NationalTeamMonitorThread 写入）
 
 同一 (代码, 类别, 方向) 在 dedup_sec 内只记一次，避免同一信号每轮扫描刷屏。
 查询走 ``.claude/skills/intraday-alerts/query_intraday_alerts.py``。
@@ -82,7 +84,7 @@ def record(
     """记录一条盘中信号。被节流跳过时返回 False。
 
     Args:
-        category: 资金流转向 / 峰谷折返 / 量价背离 / 加减仓
+        category: 资金流转向 / 峰谷折返 / 量价背离 / 加减仓 / 分时资金形态 / 宽基放量
         direction: bull（偏多/加仓） / bear（偏空/减仓）
         extra: 类别相关的附加字段（如加减仓的挂单区间、阶段、置信度）
     """
