@@ -26,6 +26,8 @@ _PRUNE_DAYS = 7
 _SOURCE_PRIORITY = ("eastmoney", "miaoxiang", "tencent_tick", "sina_rt")
 # 同属东财逐笔口径的来源家族（可与东财序列合并/对比；tencent_tick / sina_rt 是 3 秒快照法，不可混算）
 EASTMONEY_FAMILY = ("eastmoney", "miaoxiang")
+# 候选来源的最新时点比全库最新时点落后超过该分钟数 → 视为已停更（盘中封禁/降级后不再更新），改选跟得上最新时点的来源
+STALE_GAP_MINUTES = 10
 
 
 def source_rank(src: Optional[str]) -> int:
@@ -43,6 +45,8 @@ def pick_day_source(code: str, day=None, db_path=None,
     """选某 code 某日「单一来源」（避免同一天多口径序列混算）。
 
     规则：
+      0. 新鲜度闸门：最新时点落后全库最新时点超过 STALE_GAP_MINUTES 的来源视为已停更
+         （盘中东财被封后不再更新），不参与候选，避免拿着开盘几分钟的旧序列冒充当日；
       1. 若给定 preferred_source（当日主源降级后的序列主源，如 tencent_tick）且有完整行
          → 直接用它（粘性主源：当日锁定一个来源，不随分钟数变化翻来翻去）；
       2. 否则按去重分钟数最多 → 最后时间更晚 → 来源优先级（eastmoney > miaoxiang >
@@ -76,6 +80,28 @@ def pick_day_source(code: str, day=None, db_path=None,
         return None
     if not rows:
         return None
+
+    # 新鲜度闸门：先剔除已停更的来源（最新时点落后全库最新时点超过 STALE_GAP_MINUTES）
+    def _ts_val(v):
+        if v is None:
+            return None
+        if hasattr(v, "timestamp"):
+            return v.timestamp()
+        try:
+            return datetime.fromisoformat(str(v)).timestamp()
+        except Exception:
+            return None
+
+    _ts_list = [t for t in (_ts_val(r[2]) for r in rows) if t is not None]
+    _fresh = max(_ts_list) if _ts_list else None
+    if _fresh is not None:
+        _live_rows = [
+            r for r in rows
+            if _ts_val(r[2]) is not None
+            and (_fresh - _ts_val(r[2])) <= STALE_GAP_MINUTES * 60
+        ]
+        if _live_rows:
+            rows = _live_rows
 
     if preferred_source:
         pref = str(preferred_source).strip().lower()

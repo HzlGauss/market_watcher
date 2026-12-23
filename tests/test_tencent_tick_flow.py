@@ -113,6 +113,44 @@ def test_pick_day_source_prefers_most_complete_then_priority(tmp_path):
     assert pick_day_source("588200", d, db_path=db) == "tencent_tick"
 
 
+def test_pick_day_source_stale_eastmoney_yields_to_fresher_source(tmp_path):
+    """盘中东财被封停更（只有开盘几分钟）时，不能被选为主源，要用跟得上最新时点的来源。"""
+    db = tmp_path / "ff.duckdb"
+    con, cols = _make_db(db)
+    d = date(2026, 12, 23)
+    rows = []
+    # eastmoney 7 分钟，止于 09:37
+    for i in range(7):
+        rows.append(("588710", "x", datetime(2026, 12, 23, 9, 31 + i), 1.0, 0.5, 0.5, 0.0, 0.0, "eastmoney", None))
+    # sina_rt 4 个快照，最新 10:03（落后 26 分钟）
+    for m, s in ((9, 52), (9, 55), (10, 0), (10, 3)):
+        rows.append(("588710", "x", datetime(2026, 12, 23, m, s), 2.0, 1.0, 1.0, 0.0, 0.0, "sina_rt", None))
+    con.executemany(f"INSERT INTO fund_flow_intraday VALUES ({cols})", rows)
+    con.close()
+
+    # 无偏好：eastmoney 分钟数多但已停更 → 选 sina_rt
+    assert pick_day_source("588710", d, db_path=db) == "sina_rt"
+    # 即使路由仍偏好 eastmoney（降级尚未落盘），停更也应让位
+    assert pick_day_source("588710", d, db_path=db, preferred_source="eastmoney") == "sina_rt"
+
+
+def test_pick_day_source_prefers_eastmoney_when_both_fresh(tmp_path):
+    """两源都跟得上最新时点（收盘后都到 15:00）→ 仍按分钟数多/优先级选东财。"""
+    db = tmp_path / "ff.duckdb"
+    con, cols = _make_db(db)
+    d = date(2026, 12, 23)
+    rows = []
+    for i in range(10):
+        rows.append(("588710", "x", datetime(2026, 12, 23, 14, 50 + i), 1.0, 0.5, 0.5, 0.0, 0.0, "eastmoney", None))
+    for m, s in ((14, 45), (14, 50), (14, 55), (15, 0)):
+        rows.append(("588710", "x", datetime(2026, 12, 23, m, s), 2.0, 1.0, 1.0, 0.0, 0.0, "sina_rt", None))
+    con.executemany(f"INSERT INTO fund_flow_intraday VALUES ({cols})", rows)
+    con.close()
+
+    assert pick_day_source("588710", d, db_path=db) == "eastmoney"
+    assert pick_day_source("588710", d, db_path=db, preferred_source="eastmoney") == "eastmoney"
+
+
 def test_pick_day_source_tie_prefers_eastmoney(tmp_path):
     db = tmp_path / "ff.duckdb"
     con, cols = _make_db(db)
