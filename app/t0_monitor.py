@@ -48,6 +48,7 @@ from .intraday_top import (
     should_alert,
 )
 from .sector_proxy import proxy_etf, sector_for
+from . import intraday_panel
 
 
 log = logging.getLogger(__name__)
@@ -900,6 +901,8 @@ class T0MonitorThread(threading.Thread):
         self._top_last_scan_ts = 0.0
         self._top_day = ""
         self._stop_event = threading.Event()
+        # 候选面板缓冲：一轮扫描内所有候选（含未触发）先攒着，收尾一次批量落库
+        self._panel_rows: List[dict] = []
 
     @property
     def running(self) -> bool:
@@ -994,10 +997,12 @@ class T0MonitorThread(threading.Thread):
             in_trading, reason = is_trading_time(_dt.now(), self._sessions)
             if not in_trading:
                 log.debug(f"T0 非交易时段({reason})，跳过扫描")
+                self._flush_panel_rows()  # 收盘后把上一轮余下的候选补落库
                 return
 
         if not self._data_pool.is_fresh(max_age=120):
             log.debug("数据池数据过期，跳过扫描")
+            self._flush_panel_rows()
             return
 
         if self._t0_enabled:
@@ -1037,6 +1042,82 @@ class T0MonitorThread(threading.Thread):
 
         # 每轮扫描后写信号快照，供盘中随时查询最新挂单价/支撑压力
         self._write_snapshot()
+        self._flush_panel_rows()
+
+    # ========================================================
+    # 候选面板（长期落库：全量候选而非仅触发事件，供离线重放规则）
+    # ========================================================
+
+    def _record_t0_candidate(self, item: WatchItem, quote: Quote, cand: dict,
+                             sig: Optional[T0Signal], reason: str):
+        """把单个标的的本轮做T候选（含被过滤/未触发的）记进面板缓冲。"""
+        try:
+            ts = float(cand.get("ts") or time.time())
+            dt = datetime.fromtimestamp(ts)
+            feats = {k: v for k, v in cand.items()
+                     if k not in ("code", "name", "ts")}
+            feats["reject_reason"] = reason
+            if sig is not None:
+                feats["resonance_count"] = sig.resonance_count
+                feats["resonance_axes"] = sig.resonance_axes
+                feats["space_pct"] = sig.space_pct
+                feats["conflict"] = sig.conflict
+            self._panel_rows.append({
+                "kind": "t0",
+                "code": item.code,
+                "name": item.name,
+                "bar_key": intraday_panel.bar_key_of(ts),
+                "date": dt.strftime("%Y-%m-%d"),
+                "time": dt.strftime("%H:%M:%S"),
+                "ts": ts,
+                "price": cand.get("price"),
+                "signal": sig.signal_type if sig is not None else "none",
+                "label": reason,
+                "applicable": None,
+                "features": feats,
+                "factor_version": intraday_panel.T0_FACTOR_VERSION,
+            })
+        except Exception:
+            pass
+
+    def _record_level_candidate(self, kind: str, st, date_str: str):
+        """把顶部/底部雷达本轮状态（含 level 为空的无信号状态）记进面板缓冲。"""
+        try:
+            rec = st.to_dict()
+            ts = time.time()
+            bar_time = str(rec.get("time") or "")
+            bar_key = (f"{date_str} {bar_time}" if bar_time
+                       else intraday_panel.bar_key_of(ts))
+            feats = {k: v for k, v in rec.items()
+                     if k not in ("code", "name", "price")}
+            self._panel_rows.append({
+                "kind": kind,
+                "code": st.code,
+                "name": st.name,
+                "bar_key": bar_key,
+                "date": date_str,
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "ts": ts,
+                "price": st.price,
+                "signal": st.level or "none",
+                "label": rec.get("level_label") or "",
+                "applicable": bool(st.applicable),
+                "features": feats,
+                "factor_version": (intraday_panel.TOP_FACTOR_VERSION
+                                   if kind == "top" else intraday_panel.BOTTOM_FACTOR_VERSION),
+            })
+        except Exception:
+            pass
+
+    def _flush_panel_rows(self):
+        """把本轮攒下的候选行一次性批量 upsert 进候选面板。"""
+        rows, self._panel_rows = self._panel_rows, []
+        if not rows:
+            return
+        try:
+            intraday_panel.write_rows(rows)
+        except Exception as e:
+            log.debug(f"候选面板批量落库失败: {e}")
 
     def _write_snapshot(self):
         """把当前最新做T信号快照写到 state/t0_signals.json（覆盖写，供盘中查询）"""
@@ -1192,6 +1273,7 @@ class T0MonitorThread(threading.Thread):
 
             st = evaluate_top_state(code, name, bars, applicable=applicable)
             if st is not None:
+                self._record_level_candidate("top", st, today_str)
                 self._top_last_states[code] = st
                 if st.level and st.applicable:
                     prev = self._top_last_alert.get(code)
@@ -1204,6 +1286,7 @@ class T0MonitorThread(threading.Thread):
 
             bst = evaluate_bottom_state(code, name, bars, applicable=applicable)
             if bst is not None:
+                self._record_level_candidate("bottom", bst, today_str)
                 self._bottom_last_states[code] = bst
                 # B1 只在「潜在向上空间/盈亏比够大」时才推送，避免下跌日满地 B1 噪音；
                 # 空间一般的 B1 仍留在快照/skill 里备查。
@@ -1620,14 +1703,28 @@ class T0MonitorThread(threading.Thread):
         """评估单个标的的做T信号（基于5分钟K线）"""
         # 获取当前价格
         price = quote.price or quote.pre_close or 0
-        if price <= 0:
+        now_ts = time.time()
+        # 候选面板：不论最终是否触发，都把这轮算出的因子落一行（供离线重放规则）
+        cand: dict = {
+            "price": price,
+            "ts": now_ts,
+            "change_pct": getattr(quote, "change_pct", None),
+            "amount": getattr(quote, "amount", None),
+        }
+
+        def _drop(reason: str):
+            self._record_t0_candidate(item, quote, cand, None, reason)
             return None
+
+        if price <= 0:
+            return _drop("no_price")
 
         # 计算支撑压力位（传现价，取下方最近支撑/上方最近压力，避免最宽带失真）
         sr = calc_support_resistance(t0_klines, lookback=40, price=price)
 
         if sr.support is None or sr.resistance is None:
-            return None
+            return _drop("no_sr")
+        cand.update({"support": sr.support, "resistance": sr.resistance, "atr": sr.atr})
 
         # 计算技术指标（基于5分钟K线）
         tech = get_technical_summary(quote, t0_klines)
@@ -1640,6 +1737,11 @@ class T0MonitorThread(threading.Thread):
         bb_squeeze_note = ""
         if squeeze_info:
             bb_squeeze_note = f"带宽{squeeze_info['width']:.1f}%/分位{squeeze_info['percentile']:.0f}%"
+        cand.update({
+            "bb_signal": tech.bb_signal or "",
+            "bb_width": tech.bb_width,
+            "bb_squeeze": bb_squeeze,
+        })
 
         # 计算盈亏比：买入侧 reward=上方空间/risk=下方空间，卖出侧反过来。
         upside = sr.resistance - price   # 到压力的空间
@@ -1656,15 +1758,20 @@ class T0MonitorThread(threading.Thread):
         # 区间宽度至少需要覆盖交易成本 + 有利润空间
         range_width = sr.resistance - sr.support
         min_width = price * 0.008  # 至少 0.8%（覆盖双向成本 ~0.15% + 利润空间）
+        cand.update({
+            "risk_reward": risk_reward,
+            "sell_risk_reward": sell_risk_reward,
+            "range_width_pct": round(range_width / price * 100, 2) if price > 0 else None,
+        })
         if range_width < min_width:
-            return None
+            return _drop("narrow_range")
 
         # 日内振幅检查：太小无利润空间，跳过
         intrabar = self._calc_intraday_bias(quote)
         if intrabar is None:
-            return None
+            return _drop("no_amplitude")
         if intrabar["amplitude_low"]:
-            return None
+            return _drop("low_amplitude")
 
         # 5分钟均线排列 → 单边/震荡。这里不能用 detect_market_regime 判「窄幅震荡」——
         # 它的 bb_width<5% 阈值按日K校准，喂 5 分钟K线时几乎恒判「窄幅震荡」，误杀全部信号。
@@ -1680,6 +1787,7 @@ class T0MonitorThread(threading.Thread):
                 trend_direction = 1
             elif trend_ma.alignment in ("空头排列", "空头反弹"):
                 trend_direction = -1
+        cand.update({"ma_align": ma_align, "trend_direction": trend_direction})
 
         # 计算建议挂单价格
         suggested = _compute_suggested_prices(sr, price, quote)
@@ -1709,6 +1817,11 @@ class T0MonitorThread(threading.Thread):
         sell_count = len(sell_reasons)
         BUY_TOTAL = 13   # 买入总条件数
         SELL_TOTAL = 12  # 卖出总条件数
+        cand.update({
+            "buy_count": buy_count, "sell_count": sell_count,
+            "vol_stagflation_count": vol_stag_n,
+            "vol_absorption_count": vol_absorption_n,
+        })
 
         # RR 门槛：根据支撑/压力强度动态调整
         # 强支撑（3重共振）→ 0.15, 中支撑（2重）→ 0.2, 弱支撑（单一）→ 0.3
@@ -1734,16 +1847,23 @@ class T0MonitorThread(threading.Thread):
         elif trend_direction == -1:  # 15min 空头
             MIN_RR_BUY = min(0.40, MIN_RR_BUY + 0.10)  # 逆大级别抄底收紧
             MIN_RR_SELL = max(0.10, MIN_RR_SELL - 0.05)
+        cand.update({
+            "sup_confluence": sup_confluence, "res_confluence": res_confluence,
+            "min_rr_buy": round(MIN_RR_BUY, 2), "min_rr_sell": round(MIN_RR_SELL, 2),
+        })
 
         # 信号冷却：同一标的至少间隔 300 秒才允许翻转方向
         COOLDOWN_SEC = 300
-        now_ts = time.time()
 
         # 计算概率和空间（真实条件数略高于 BUY_TOTAL/SELL_TOTAL，clamp 到 100 防超）
         buy_prob = min(100, round(buy_count / BUY_TOTAL * 100)) if buy_count > 0 else 0
         sell_prob = min(100, round(sell_count / SELL_TOTAL * 100)) if sell_count > 0 else 0
         upside_pct = round((sr.resistance - price) / price * 100, 1) if price > 0 else 0
         downside_pct = round((price - sr.support) / price * 100, 1) if price > 0 else 0
+        cand.update({
+            "buy_prob": buy_prob, "sell_prob": sell_prob,
+            "upside_pct": upside_pct, "downside_pct": downside_pct,
+        })
 
         def _build_signal(reasons_list, sig_type, prob, space_pct, space_label, rr):
             reason = "; ".join(reasons_list)
@@ -1799,15 +1919,20 @@ class T0MonitorThread(threading.Thread):
                 resonance_axes=axes,
             )
 
+        def _done(sig: T0Signal) -> T0Signal:
+            """触发的信号也记进候选面板（含共振轴/空间等派生特征）。"""
+            self._record_t0_candidate(item, quote, cand, sig, "signal")
+            return sig
+
         if buy_count > sell_count and buy_reasons:
             # RR 过滤（动态门槛）
             if risk_reward < MIN_RR_BUY:
                 log.debug(f"{item.name}: 买入条件{buy_count}个但RR={risk_reward}<{MIN_RR_BUY}(支撑{sup_confluence}重)，跳过")
-                return None
+                return _drop("rr_filter_buy")
             # 冷却过滤
             if in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_SELL:
                 log.info(f"{item.name}: 买入信号冷却中(上次为卖出，{now_ts-last_ts:.0f}秒前)")
-                return None
+                return _drop("cooldown")
             # 冲突标注
             conflict_note = ""
             if sell_count >= buy_count - 1 and sell_count >= 4:
@@ -1816,15 +1941,15 @@ class T0MonitorThread(threading.Thread):
             sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward, buy_reasons,
                              conflict=bool(conflict_note))
             self._last_signal_time[item.code] = now_ts
-            return sig
+            return _done(sig)
 
         if sell_count > buy_count and sell_reasons:
             if sell_risk_reward < MIN_RR_SELL:
                 log.debug(f"{item.name}: 卖出条件{sell_count}个但RR={sell_risk_reward}<{MIN_RR_SELL}(压力{res_confluence}重)，跳过")
-                return None
+                return _drop("rr_filter_sell")
             if in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_BUY:
                 log.info(f"{item.name}: 卖出信号冷却中(上次为买入，{now_ts-last_ts:.0f}秒前)")
-                return None
+                return _drop("cooldown")
             conflict_note = ""
             if buy_count >= sell_count - 1 and buy_count >= 4:
                 conflict_note = "⚠️多空分歧(买卖条件接近) "
@@ -1832,7 +1957,7 @@ class T0MonitorThread(threading.Thread):
             sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward, sell_reasons,
                              conflict=bool(conflict_note))
             self._last_signal_time[item.code] = now_ts
-            return sig
+            return _done(sig)
 
         # 条件数相等时，优先选有背离信号的（但也受RR限制）
         if buy_reasons and sell_reasons:
@@ -1843,28 +1968,28 @@ class T0MonitorThread(threading.Thread):
                 sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward, buy_reasons,
                                  conflict=True)
                 self._last_signal_time[item.code] = now_ts
-                return sig
+                return _done(sig)
             if sell_has_divergence and not buy_has_divergence and sell_risk_reward >= MIN_RR_SELL and not (in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_BUY):
                 reason = "⚠️多空分歧(背离偏空) " + _build_signal(sell_reasons, T0Signal.SIGNAL_SELL, sell_prob, downside_pct, "下跌", sell_risk_reward)
                 sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward, sell_reasons,
                                  conflict=True)
                 self._last_signal_time[item.code] = now_ts
-                return sig
+                return _done(sig)
 
         # 仅一侧有信号（也需要 RR 过滤）
         if buy_reasons and risk_reward >= MIN_RR_BUY and not (in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_SELL):
             reason = _build_signal(buy_reasons, T0Signal.SIGNAL_BUY, buy_prob, upside_pct, "上涨", risk_reward)
             sig = _mk_signal(T0Signal.SIGNAL_BUY, reason, risk_reward, buy_reasons)
             self._last_signal_time[item.code] = now_ts
-            return sig
+            return _done(sig)
 
         if sell_reasons and sell_risk_reward >= MIN_RR_SELL and not (in_cooldown and last_sig.signal_type == T0Signal.SIGNAL_BUY):
             reason = _build_signal(sell_reasons, T0Signal.SIGNAL_SELL, sell_prob, downside_pct, "下跌", sell_risk_reward)
             sig = _mk_signal(T0Signal.SIGNAL_SELL, reason, sell_risk_reward, sell_reasons)
             self._last_signal_time[item.code] = now_ts
-            return sig
+            return _done(sig)
 
-        return None
+        return _drop("no_signal")
 
     # ---------------------------------------------------------------- 加减仓信号
 
