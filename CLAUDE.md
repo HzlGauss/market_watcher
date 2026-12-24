@@ -164,6 +164,12 @@ py .claude/skills/t0-query/query_t0.py [代码]
 # Unified intraday signal backtest (盘中信号统一回测：做T/日内顶底/盘中提醒四类事件一次跑，分区因子分桶胜率；标签持久化，建议每日 15:05 后带 --refresh 跑以补齐收盘最后一根 5 分钟 bar)
 py .claude/skills/t0-query/backtest_t0_events.py [--source all|t0|top|bottom|alert] [--horizon 30] [--min-n 3] [--rebuild] [--refresh]
 
+# Candidate panel forward-return labels (候选面板前向收益补算：给全量候选(含未触发)算15/30/60分钟收益，收盘后跟 backtest --refresh 一起跑，min5只留15天)
+py tools/label_candidate_panel.py [--days 15] [--no-refresh]
+
+# Candidate panel P1 descriptive evaluation (候选面板P1描述性评估：全候选/已触发分桶 + 衰减权重 vs 不加权 + Kish n_eff + 按日block bootstrap；样本≥20交易日后跑，只出假设不调参)
+py tools/eval_candidate_panel.py [--kind all|t0|top|bottom] [--horizon 30] [--tau 40] [--cost 0.2] [--min-n 20] [--days 0] [--bootstrap 500]
+
 # Query intraday alert journal (盘中信号日志：资金流转向/峰谷折返/量价背离/加减仓，支持按标的/类别/日期/最近N天)
 py .claude/skills/intraday-alerts/query_intraday_alerts.py [代码/名称] [--type 转向|峰谷|背离|加减仓] [--date YYYY-MM-DD] [--days N] [--latest] [--asc]
 
@@ -208,6 +214,7 @@ py tools/local_query.py <代码> [名称] [日K天数]
 | 历史日K（前复权，持仓ETF） | `data/etf_kline.duckdb`（marketdb dump 无 ETF，另建） | `app/etf_kline_local.read_daily(code, market)`（`fetch_daily_local_first` 对 ETF 号段自动走此库） |
 | 当日资金流（五档净流入时序） | `data/fund_flow_intraday.duckdb`（东财可用时 1 分钟全量回补，封禁时单点快照） | `app/intraday_store.latest_snapshot(code)`；完整分钟序列 `app.data_fetcher.fetch_fund_flow_intraday_series(code, market)`（东财 `fflow/kline/get?klt=1&lmt=0`），落库用 `app/intraday_store.write_series` |
 | 5分钟K（保留15自然日） | `data/min5.duckdb` | `app/min5_local.read_history(code, market)` |
+| 盘中候选面板（做T/顶底每轮全量候选因子 + 前向收益，长期保留） | `data/intraday_panel.duckdb`（candidate_panel / candidate_outcomes） | `app/intraday_panel`（T0MonitorThread 每轮扫描 upsert；`tools/label_candidate_panel.py` 收盘后补标；设计与实施规范见仓库根 `INTRADAY_PANEL_REWEIGHTING_PLAN.md`） |
 | ETF份额（官方盘后申赎口径：沪市逐日精确 + 深市快照T+1推断） | `data/etf_share.duckdb` | `app/etf_share_local.net_subscribe(code, days)`（净申赎=当日-上日份额） |
 | ETF五档资金流 + 估值分位（盘后落库缓存） | `data/etf_metrics.duckdb` | `app/etf_metrics_cache`（盘后读缓存、盘中实时；主菜单E/etf-holdings skill 共用） |
 | 行业景气落库 | `data/sector_beta.duckdb` | sector-beta skill |
