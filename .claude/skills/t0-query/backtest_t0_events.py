@@ -606,7 +606,11 @@ def _load_bars(code: str, name: str = "") -> Optional[list]:
 
 
 def evaluate_event(ev: dict, bars: list, horizon_bars: int) -> Optional[dict]:
-    """计算该事件在给定前向窗口的收益；数据不足返回 None。"""
+    """计算该事件在给定前向窗口的收益；数据不足返回 None。
+
+    前向终点 = bars[idx+horizon_bars].close；MFE/MAE 窗口排除含事件的那根 bar
+    （bars[idx] 以结束时间标注、high/low 含事件前价格），从 idx+1 起，避免前视偏差。
+    """
     ev_dt = datetime.fromtimestamp(float(ev["event_ts"]))
     price = float(ev.get("price") or 0)
     if price <= 0:
@@ -636,8 +640,11 @@ def evaluate_event(ev: dict, bars: list, horizon_bars: int) -> Optional[dict]:
     raw_ret = (fwd_close - price) / price * 100
     dir_ret = raw_ret if is_buy else -raw_ret
 
-    highs = [float(b.high) for b in window if b.high]
-    lows = [float(b.low) for b in window if b.low]
+    # MFE/MAE 窗口排除含事件的那根 bar（bars[idx] 以结束时间标注、high/low 含事件前
+    # 价格），从 idx+1 起到前向终点，避免前视偏差
+    mfe_window = bars[idx + 1: idx + horizon_bars + 1]
+    highs = [float(b.high) for b in mfe_window if b.high]
+    lows = [float(b.low) for b in mfe_window if b.low]
     if highs and lows:
         if is_buy:
             mfe = (max(highs) - price) / price * 100

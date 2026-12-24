@@ -258,6 +258,10 @@ def _compute_outcome(ts: float, price: float, bars: list) -> Optional[dict]:
     入场价 = 候选记录的 price；前向窗口从「第一根 dt >= 扫描时刻」的 bar 起，
     不跨交易日；15/30/60 分钟 = 3/6/12 根 5 分钟 bar；MFE/MAE 取 30 分钟窗口内
     最高/最低价相对入场价的偏移（原始方向：涨为正）。
+
+    MFE/MAE 窗口排除含信号的那根 bar（bars[idx]）：min5 以结束时间标注，该 bar 的
+    high/low 含信号前价格，纳入即前视偏差；故窗口从 idx+1 起，仍是到 30 分钟终点
+    （idx+_HORIZON_BARS[30]）为止。fwd_ret 用 bars[idx+n].close 无此问题，保持不变。
     """
     if not bars or not price or price <= 0:
         return None
@@ -288,7 +292,7 @@ def _compute_outcome(ts: float, price: float, bars: list) -> Optional[dict]:
                 continue
         out[f"fwd_ret_{h}"] = None
 
-    win = bars[idx: idx + _HORIZON_BARS[30] + 1]
+    win = bars[idx + 1: idx + _HORIZON_BARS[30] + 1]
     same_day = all(
         (_bar_dt(b) or ev_dt).strftime("%Y-%m-%d") == ev_date for b in win
     )

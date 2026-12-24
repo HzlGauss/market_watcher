@@ -100,3 +100,48 @@ def test_refresh_no_today_events_is_noop(bt, monkeypatch):
     bt.refresh_today_bars({"t0": [_ev("588200", yesterday)]})
 
     assert called == []
+
+
+def _bars_from_closes(day: str, closes: list[float]):
+    """造全天 5 分钟 K（09:35~11:30 + 13:05~15:00），close 序列即传入的 closes。"""
+    import datetime as dt
+    from app.models import KlineData
+
+    d = dt.datetime(int(day[:4]), int(day[5:7]), int(day[8:10]))
+    times = []
+    t = d.replace(hour=9, minute=35)
+    while t <= d.replace(hour=11, minute=30):
+        times.append(t)
+        t += dt.timedelta(minutes=5)
+    t = d.replace(hour=13, minute=5)
+    while t <= d.replace(hour=15, minute=0):
+        times.append(t)
+        t += dt.timedelta(minutes=5)
+    out = []
+    for i, t in enumerate(times):
+        c = closes[i] if i < len(closes) else (closes[-1] if closes else 1.0)
+        out.append(KlineData(date=t.strftime("%Y-%m-%d %H:%M:%S"), open=c,
+                             high=c * 1.001, low=c * 0.999, close=c, volume=100.0))
+    return out
+
+
+def test_evaluate_event_mfe_mae_excludes_signal_bar(bt):
+    """MFE/MAE 窗口须排除含事件的那根 bar（bars[idx]），否则把它之前的高低点算进来。
+
+    对齐 app/intraday_panel._compute_outcome：入场价 0.5（09:34:10 扫描），
+    09:35 bar（idx=0）close=1.0/high=1.001/low=0.999 含事件前价格，不能进 MFE/MAE 窗口。
+    """
+    day = "2026-12-24"
+    closes = [1.0, 1.01, 1.02, 1.03, 1.02, 1.01, 1.04, 1.03]
+    bars = _bars_from_closes(day, closes)
+    ev = {
+        "event_ts": _dt.datetime(2026, 12, 24, 9, 34, 10).timestamp(),
+        "price": 1.0, "signal_type": "buy",
+    }
+    m = bt.evaluate_event(ev, bars, horizon_bars=6)
+    # idx=0；前向终点 bars[idx+6].close=1.04 → 收益 +4%；窗口[idx+1..idx+6]
+    assert m["dir_ret"] == pytest.approx(4.0)
+    # MFE 取窗口内 max high = 1.04*1.001 → +4.104%
+    assert m["mfe"] == pytest.approx(4.104)
+    # MAE 取窗口内 min low = 1.01*0.999 → +0.899%（09:35 bar 的 low=0.999 被排除）
+    assert m["mae"] == pytest.approx(0.899)

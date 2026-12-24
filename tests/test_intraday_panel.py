@@ -164,9 +164,10 @@ def test_label_pending_computes_forward_returns(panel_db, monkeypatch):
     assert r15 == pytest.approx(3.0)
     assert r30 == pytest.approx(4.0)
     assert r60 == pytest.approx(2.0)
-    # 30min 窗口（idx..idx+6）：最高价 1.04*1.001、最低价 1.0*0.999
+    # 30min 窗口（idx+1..idx+6）：排除信号 bar（09:35，close=1.0）避免前视；
+    # 窗口内最高 close 1.04(idx+6)、最低 close 1.01(idx+1)
     assert mfe == pytest.approx(4.104)
-    assert mae == pytest.approx(-0.1)
+    assert mae == pytest.approx(0.899)
 
     # 再跑一次：已标 ok 的不再重复检查
     stats2 = intraday_panel.label_pending(days_back=15)

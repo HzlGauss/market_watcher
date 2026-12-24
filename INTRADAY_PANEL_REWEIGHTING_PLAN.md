@@ -60,11 +60,11 @@ py tools/label_candidate_panel.py                            # 候选面板前�
 | `kind` / `code` / `bar_key` / `date` | 业务键（与 candidate_panel 对应） |
 | `status` | `ok` 已算出 / `unavailable` 当日走完但尾盘窗口跨日算不出 / `expired` 超 min5 保留期仍无数据 |
 | `fwd_ret_15/30/60` | 相对候选 `price` 的原始收益 %（=3/6/12 根 5 分钟 bar，不跨交易日） |
-| `mfe_30` / `mae_30` | 30 分钟窗口内最高/最低价相对入场价的偏移 %（原始方向） |
+| `mfe_30` / `mae_30` | 30 分钟窗口内最高/最低价相对入场价的偏移 %（原始方向；窗口从 `idx+1` 起，排除含信号的那根 bar 以避免前视） |
 | `fwd_close_30` | 30 分钟窗口末收盘价 |
 | `computed_at` | 计算时间 |
 
-口径与 `backtest_t0_events.py` 一致：入场价=候选记录的 `price`；前向窗口从「第一根 `dt >= ts` 的 bar」起；不跨交易日。盘中/缺收盘 bar 时**不落库**，下次重试（避免半截标签被永久冻结）。
+口径与 `backtest_t0_events.py` 一致：入场价=候选记录的 `price`；前向收益从「第一根 `dt >= ts` 的 bar」到 `idx+horizon_bars`；不跨交易日。MFE/MAE 窗口从 `idx+1` 起（`bars[idx]` 以结束时间标注、high/low 含信号前价格，纳入即前视偏差）。盘中/缺收盘 bar 时**不落库**，下次重试（避免半截标签被永久冻结）。
 
 ### 2.2 数据质量检查（周度，后续可脚本化）
 
