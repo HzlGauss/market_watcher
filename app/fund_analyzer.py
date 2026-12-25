@@ -271,13 +271,14 @@ def _fetch_all_navs(funds: list[dict]) -> list[dict]:
                     existing_map = {item["date"]: item["nav"] for item in existing.get("data", [])}
                     # 合并新数据（只补充新数据中不存在的日期，不覆盖历史数据）
                     merged_map = {**existing_map}
-                    for date, nav in nav["nav_map"].items():
+                    for date, nav_val in nav["nav_map"].items():
                         if date not in merged_map:
-                            merged_map[date] = nav
+                            merged_map[date] = nav_val
                     # 按日期排序
                     sorted_dates = sorted(merged_map.keys())
                     merged_series = [merged_map[d] for d in sorted_dates]
 
+                    nav["nav_map"] = merged_map
                     nav["nav_series"] = merged_series
                     nav["days"] = len(merged_series)
                     nav["start_date"] = sorted_dates[0] if sorted_dates else ""

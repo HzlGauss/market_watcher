@@ -163,8 +163,11 @@ def _get(path: str, params: Optional[dict] = None, _retries: int = 2):
             payload = None
         if not isinstance(payload, dict):
             if attempt < _retries:
-                wait = 1.5 * (attempt + 1)
-                log.warning(f"同花顺接口返回非 JSON 响应(HTTP {status})，{wait:.1f}s 后重试({attempt + 1}/{_retries})...")
+                ra = _retry_after_seconds(resp)
+                wait = ra if ra is not None else 1.5 * (attempt + 1)
+                log.warning(
+                    f"同花顺接口返回非 JSON 响应(HTTP {status})，{wait:.1f}s 后重试({attempt + 1}/{_retries})..."
+                )
                 time.sleep(wait)
                 continue
             log.warning(f"同花顺接口返回非 JSON 响应(HTTP {status}): {path}")

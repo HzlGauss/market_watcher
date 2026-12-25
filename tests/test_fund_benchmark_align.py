@@ -116,3 +116,42 @@ def test_fetch_nav_paginates_past_20_rows_per_page(monkeypatch):
     nav = fund_analyzer._fetch_nav("005827")
     assert pages == [1, 2, 3]
     assert len(nav["nav_series"]) == 45
+
+
+def test_fetch_all_navs_incremental_merges_history(monkeypatch):
+    """增量分支：合并历史+新净值，不崩溃且 nav_map 被完整更新（持久化不截断）。"""
+    from app import fund_analyzer
+
+    old_dates = [f"2025-{m:02d}-{d:02d}" for m in range(1, 4) for d in range(1, 21)]  # 60 条
+    history = {
+        "005827": {
+            "data": [{"date": d, "nav": 1.0 + i * 0.001} for i, d in enumerate(old_dates)],
+            "last_update": "2026-01-01T00:00:00",
+        }
+    }
+    new_map = {f"2026-04-0{i}": 2.0 + i * 0.01 for i in range(1, 6)}  # 5 条新日期
+    calls = []
+
+    def fake_fetch(code, incremental=False):
+        calls.append((code, incremental))
+        return {
+            "date": "2026-04-05",
+            "nav": 2.05,
+            "daily_change": "1.0",
+            "nav_series": [new_map[d] for d in sorted(new_map)],
+            "nav_map": dict(new_map),
+            "start_date": "2026-04-01",
+            "days": 5,
+        }
+
+    saved = {}
+    monkeypatch.setattr(fund_analyzer, "_load_fund_history", lambda: history)
+    monkeypatch.setattr(fund_analyzer, "_save_fund_history", lambda h: saved.update(h))
+    monkeypatch.setattr(fund_analyzer, "_fetch_nav", fake_fetch)
+
+    results = fund_analyzer._fetch_all_navs([{"code": "005827", "name": "易方达蓝筹精选"}])
+    assert calls == [("005827", True)]
+    assert results[0]["days"] == 65
+    assert results[0]["nav_map"] == {**{d: 1.0 + i * 0.001 for i, d in enumerate(old_dates)}, **new_map}
+    assert results[0]["start_date"] == "2025-01-01"
+    assert len(saved["005827"]["data"]) == 65

@@ -122,6 +122,21 @@ def test_rate_limited_exhausts_retries(monkeypatch):
     assert sleeps == [1.5, 3.0]
 
 
+def test_non_json_429_honors_retry_after(monkeypatch):
+    ok = _Resp(200, {"code": 0, "data": {"ok": 1}})
+    fake, sleeps = _wire(monkeypatch, [_Resp(429, None, {"Retry-After": "7"}), ok])
+    assert hithink._get("/api/x") == {"ok": 1}
+    assert len(fake.calls) == 2
+    assert sleeps == [7.0]
+
+
+def test_non_json_429_without_retry_after_uses_backoff(monkeypatch):
+    ok = _Resp(200, {"code": 0, "data": {"ok": 1}})
+    _fake, sleeps = _wire(monkeypatch, [_Resp(429, None), ok])
+    assert hithink._get("/api/x") == {"ok": 1}
+    assert sleeps == [1.5]
+
+
 def test_non_retryable_error_logs_request_id(monkeypatch):
     fake, sleeps = _wire(monkeypatch, [_Resp(200, {"code": 1002, "message": "bad param", "request_id": "req-bad-9"})])
     logs: list[str] = []
