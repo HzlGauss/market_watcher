@@ -175,8 +175,9 @@ def _fetch_nav(code: str, incremental: bool = False) -> dict | None:
         incremental: 是否增量更新（只获取最近5日），默认False获取250日完整数据
     """
     all_rows = []
-    page_size = 5 if incremental else 100
-    max_pages = 1 if incremental else 3
+    # 上游每页最多返回 20 条（pageSize 传 100 也只回 20 条），250 交易日 ≈ 13 页
+    page_size = 5 if incremental else 20
+    max_pages = 1 if incremental else 13
 
     # 分页请求获取净值数据
     for page in range(1, max_pages + 1):

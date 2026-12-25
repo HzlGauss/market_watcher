@@ -1,7 +1,7 @@
 """
 同花顺官方金融数据服务 (fuyao.aicubes.cn) 客户端封装
 
-直连 REST，复用 app.http_client 的 HttpClient（重试/SSL/连接池）。
+直连 REST，复用 app.http_client 的 HttpClient（连接池/SSL/禁重定向；重试统一在 _get 内处理）。
 返回纯 dict / list，不引入 pandas；所有函数在 key 缺失或请求失败时返回空，
 供上层作为兜底源（新浪 → 同花顺 → AKShare）或主源（涨跌停/龙虎榜）使用。
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -50,7 +51,66 @@ def thscode(code: str, market: str = "") -> str:
 
 # 业务层瞬时错误重试码：429 限流 + 4001/5001/5002/5003（上游 DataAPI 超时/不可用/异常）。
 # 这些通常退避重试即可恢复；其余业务错误（1002 参数非法、3001 代码不存在等）直接返回 None。
+# 注意：code=4001 的 message 含 daily_limited 是「今日额度已用尽」，不重试并熔断至次日，
+# 只有 rate_limited（或其他限流提示）才按瞬时错误退避重试。
 _RETRY_CODES = {429, 4001, 5001, 5002, 5003}
+
+# 账户限额（上游 2026-12-18.2 起：HTTP 429 + code=4001，message 区分 rate_limited / daily_limited）
+_RETRY_AFTER_CAP = 30.0  # 对齐上游 CLI MAX_RETRY_AFTER_MS=30s，防 Retry-After 过长阻塞同步调用
+_DAILY_LIMIT_LOCK = threading.Lock()
+_DAILY_LIMIT_DAY = ""  # 当日触发 daily_limited 的上海日期(YYYY-MM-DD)；熔断至次日
+
+
+def _sh_today() -> str:
+    return datetime.now(_SH_TZ).strftime("%Y-%m-%d")
+
+
+def _daily_limit_tripped() -> bool:
+    """今日是否已触发同花顺日限额熔断（跨日自动解除）。"""
+    return _DAILY_LIMIT_DAY == _sh_today()
+
+
+def _trip_daily_limit(path: str, msg: str, request_id: str) -> None:
+    """记录日限额熔断：当日不再调用同花顺接口，仅首次打 WARNING。"""
+    global _DAILY_LIMIT_DAY
+    with _DAILY_LIMIT_LOCK:
+        first = _DAILY_LIMIT_DAY != _sh_today()
+        _DAILY_LIMIT_DAY = _sh_today()
+    if first:
+        log.warning(
+            f"同花顺账户今日额度已用尽(daily_limited)，停止自动重试至次日: "
+            f"{path} request_id={request_id} msg={msg}"
+        )
+
+
+def _is_daily_limited(code, msg: str) -> bool:
+    return code == 4001 and "daily_limited" in (msg or "")
+
+
+def _retry_after_seconds(resp) -> Optional[float]:
+    """解析 HTTP Retry-After 头（秒数或 HTTP-date），截断到 _RETRY_AFTER_CAP；无/非法返回 None。"""
+    try:
+        raw = resp.headers.get("Retry-After") if resp is not None else None
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    try:
+        if raw.isdigit():
+            secs = float(raw)
+        else:
+            from email.utils import parsedate_to_datetime
+
+            dt = parsedate_to_datetime(raw)
+            if dt is None:
+                return None
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            secs = (dt - datetime.now(timezone.utc)).total_seconds()
+    except Exception:
+        return None
+    return max(0.0, min(float(secs), _RETRY_AFTER_CAP))
 
 # 盘前/非交易时段，A 股实时快照是上一交易日的陈旧数据，上游按「超过 30s 硬过期」返回
 # 5003（A-share snapshot exceeded hard expiry PT30S）。秒级重试无法恢复 → 不重试；
@@ -76,34 +136,63 @@ def _log_snapshot_expired(path: str, msg: str) -> None:
 def _get(path: str, params: Optional[dict] = None, _retries: int = 2):
     """带鉴权 GET，返回 payload 的 data 字段；key 缺失 / 失败 / 业务错误返回 None。
 
-    HTTP 层 429/5xx 由 HttpClient 重试；业务层 _RETRY_CODES（限流/上游瞬时故障，HTTP 200
-    返回）在此额外重试 _retries 次（退避）。
+    重试统一在本函数处理（hithink_client 已关闭 urllib3 层重试，见 app/http_client.py）：
+      - HTTP 429 / code=4001：message 含 daily_limited → 进程级熔断至次日、不重试；
+        其余（rate_limited）→ 退避重试（优先 Retry-After，截断 ≤30s）。
+      - code=5001/5002/5003 与网络/HTTP 异常 → 有限退避重试 _retries 次。
+      - 快照硬过期（5003 hard expiry）确定性失败，不重试。
     """
     key = _api_key()
     if not key:
         return None
+    if _daily_limit_tripped():
+        return None
     for attempt in range(_retries + 1):
         resp = hithink_client.get(path, params=params, headers={"X-api-key": key})
         if resp is None:
+            if attempt < _retries:
+                wait = 1.5 * (attempt + 1)
+                log.warning(f"同花顺接口请求失败（网络/HTTP 异常），{wait:.1f}s 后重试({attempt + 1}/{_retries})...")
+                time.sleep(wait)
+                continue
             return None
+        status = getattr(resp, "status_code", 200)
         try:
             payload = resp.json()
         except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            if attempt < _retries:
+                wait = 1.5 * (attempt + 1)
+                log.warning(f"同花顺接口返回非 JSON 响应(HTTP {status})，{wait:.1f}s 后重试({attempt + 1}/{_retries})...")
+                time.sleep(wait)
+                continue
+            log.warning(f"同花顺接口返回非 JSON 响应(HTTP {status}): {path}")
             return None
         code = payload.get("code")
         if code == 0:
             return payload.get("data")
         msg = str(payload.get("message") or "")
+        request_id = str(payload.get("request_id") or "-")
+        # 日限额：停止自动重试，进程级熔断到次日（HTTP 429 与 HTTP 200 旧口径都覆盖）
+        if _is_daily_limited(code, msg):
+            _trip_daily_limit(path, msg, request_id)
+            return None
         # 快照硬过期是确定性的（盘前/非交易时段拿不到新快照），重试只会白等 5.5s。
         if code == 5003 and "hard expiry" in msg:
             _log_snapshot_expired(path, msg)
             return None
-        if code in _RETRY_CODES and attempt < _retries:
-            wait = 1.5 * (attempt + 1)
-            log.warning(f"同花顺接口瞬时错误(code={code})，{wait:.1f}s 后重试({attempt + 1}/{_retries})...")
+        retryable = status == 429 or code in _RETRY_CODES
+        if retryable and attempt < _retries:
+            ra = _retry_after_seconds(resp)
+            wait = ra if ra is not None else 1.5 * (attempt + 1)
+            log.warning(
+                f"同花顺接口瞬时错误(code={code}, HTTP {status}, request_id={request_id})，"
+                f"{wait:.1f}s 后重试({attempt + 1}/{_retries})..."
+            )
             time.sleep(wait)
             continue
-        log.warning(f"同花顺接口返回错误: code={code} {payload.get('message')}")
+        log.warning(f"同花顺接口返回错误: code={code} {msg} (request_id={request_id})")
         return None
     return None
 
@@ -929,11 +1018,27 @@ def _fund_ths_batch(codes: list[str]) -> str:
 
 
 def fetch_fund_nav_snapshot(codes: list[str]) -> list[dict]:
-    """批量基金最新净值快照（1–20 只），返回 item 列表（含 thscode/单位净值/复权净值）。"""
+    """批量基金最新净值快照（1–20 只），返回 item 列表。
+
+    字段：thscode / unit_nav / adj_nav + nav_date / chg_pct / chg_pct_date
+    （后三项为 2026-12-23 新增，缺失时省略；nav_date/chg_pct_date 为毫秒时间戳）。
+    """
     ths = _fund_ths_batch(codes)
     if not ths:
         return []
     data = _get("/api/fund/performance/nav-snapshot", {"thscodes": ths})
+    return list(data.get("item") or []) if data else []
+
+
+def fetch_fund_nav_volatility(codes: list[str]) -> list[dict]:
+    """批量基金净值波动 RSI（1–20 只），返回 item 列表 [{thscode, rsi}]。
+
+    注意 rsi 为上游原值 0–1 比例（四位小数），与历史业绩指标 rsi_pct 百分数口径差 100 倍。
+    """
+    ths = _fund_ths_batch(codes)
+    if not ths:
+        return []
+    data = _get("/api/fund/performance/nav-volatility", {"thscodes": ths})
     return list(data.get("item") or []) if data else []
 
 

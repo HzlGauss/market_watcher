@@ -16,7 +16,7 @@
 输出数据包：
     ① 基本信息（全称/成立日/规模/最新净值/费率/管理公司，同花顺 + 东财净值兜底）
     ② 净值绩效指标（年化收益/年化波动/夏普/最大回撤/卡玛/胜率/盈亏比，东财净值计算）
-    ③ 相对基准（业绩比较基准 + 超额收益/信息比率/Beta/Alpha）
+    ③ 相对基准（同花顺主跟踪指数日K 优先 + 超额收益/信息比率/Beta/Alpha，回退东财业绩基准）
     ④ 区间收益 + 同类排名（近月/季/半年/年/三年/五年/今年/成立以来，同花顺）
     ⑤ 重仓股 + 行业配置（前十大持仓/行业占比/集中度，同花顺）
     ⑥ 持有人 + 分红 + 诊断（机构占比/户数/分红次数/诊断评分，同花顺）
@@ -151,6 +151,66 @@ def _hithink_profile(code: str):
         return items[0] if items else None
     except Exception:
         return None
+
+
+def _returns_from_aligned(nav_map: dict, idx_close: dict):
+    """按共同交易日对齐基金净值与指数收盘 → (fund_returns, bench_returns)。
+
+    日频对齐（同日期配对），不足 10 个收益点返回 (None, None)。
+    """
+    dates = sorted(d for d in nav_map if d in idx_close and nav_map[d] > 0 and idx_close[d] > 0)
+    if len(dates) < 11:
+        return None, None
+    fund_returns, bench_returns = [], []
+    for prev, cur in zip(dates, dates[1:]):
+        fund_returns.append(nav_map[cur] / nav_map[prev] - 1)
+        bench_returns.append(idx_close[cur] / idx_close[prev] - 1)
+    return fund_returns, bench_returns
+
+
+def _compute_benchmark(code: str, prof: dict | None, nav: dict, rf: float) -> tuple[str, dict]:
+    """相对基准对比 → (基准标签, metrics)。
+
+    首选同花顺基金资料的主跟踪指数 main_index_thscode + 同花顺指数日K（日频对齐）；
+    同花顺不可用（无 key / 无主跟踪指数 / 指数K线缺失）时回退东财业绩比较基准。
+    """
+    nav_map = nav.get("nav_map") or {}
+    ths_code = (prof or {}).get("main_index_thscode")
+    if ths_code and nav_map:
+        try:
+            from app import hithink
+            bars = hithink.fetch_index_kline(ths_code, days=250)
+        except Exception:
+            bars = []
+        idx_close = {
+            str(b.get("date")): float(b.get("close"))
+            for b in (bars or [])
+            if b.get("date") and b.get("close")
+        }
+        fund_returns, bench_returns = _returns_from_aligned(nav_map, idx_close)
+        if fund_returns:
+            idx_name = (prof or {}).get("main_index_name") or ""
+            label = f"{ths_code} {idx_name}".strip() + "（同花顺主跟踪指数）"
+            return label, _calc_benchmark_metrics(fund_returns, bench_returns, rf)
+
+    # 回退：东财业绩比较基准 + 东财 push2 周线（push2 被封锁时通常拿不到）
+    bench_code = _fetch_fund_benchmark(code)
+    nav_series = nav.get("nav_series") or []
+    if bench_code and nav_series:
+        bench_nav = _fetch_benchmark_nav(bench_code)
+        if bench_nav:
+            fund_returns = [
+                nav_series[i] / nav_series[i - 1] - 1
+                for i in range(1, len(nav_series))
+                if nav_series[i - 1] > 0
+            ]
+            bench_returns = [
+                (bench_nav[i] - bench_nav[i - 1]) / bench_nav[i - 1]
+                for i in range(1, len(bench_nav))
+                if bench_nav[i - 1] > 0
+            ]
+            return f"{bench_code}（东财业绩比较基准）", _calc_benchmark_metrics(fund_returns, bench_returns, rf)
+    return (bench_code or "--"), {}
 
 
 def _rank_str(r, total):
@@ -351,25 +411,7 @@ def main():
     nav_series = nav.get("nav_series") or []
     metrics = _calc_fund_metrics(nav_series, rf)
 
-    # 2. 基准对比（东财）
-    bench_code = _fetch_fund_benchmark(code)
-    bench_metrics = {}
-    if bench_code and nav_series:
-        bench_nav = _fetch_benchmark_nav(bench_code)
-        if bench_nav:
-            fund_returns = [
-                nav_series[i] / nav_series[i - 1] - 1
-                for i in range(1, len(nav_series))
-                if nav_series[i - 1] > 0
-            ]
-            bench_returns = [
-                (bench_nav[i] - bench_nav[i - 1]) / bench_nav[i - 1]
-                for i in range(1, len(bench_nav))
-                if bench_nav[i - 1] > 0
-            ]
-            bench_metrics = _calc_benchmark_metrics(fund_returns, bench_returns, rf)
-
-    # 3. 同花顺基金基本资料（有 key 时作主源；无 key 回退妙想全称）
+    # 2. 同花顺基金基本资料（主跟踪指数供基准对比；有 key 时作主源，无 key 回退妙想全称）
     prof = _hithink_profile(code)
     if prof:
         if not name:
@@ -380,6 +422,9 @@ def main():
         if not name and api_keys:
             from app.miaoxiang import MXClient
             name = _fetch_name(code, name, MXClient(api_keys)) or name
+
+    # 3. 相对基准（同花顺主跟踪指数日K 优先，回退东财业绩比较基准）
+    bench_label, bench_metrics = _compute_benchmark(code, prof, nav, rf)
 
     # 输出①基本信息（同花顺主源 + 东财净值兜底）
     print("【① 基本信息】")
@@ -411,7 +456,7 @@ def main():
     print(_fmt_metrics(metrics))
 
     # 输出③相对基准
-    print(f"【③ 相对基准（{bench_code or '--'}）】")
+    print(f"【③ 相对基准（{bench_label or '--'}）】")
     print(_fmt_benchmark(bench_metrics))
 
     # 输出④~⑦ 同花顺基金深度数据（区间收益/持仓/持有人诊断/经理）

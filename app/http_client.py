@@ -22,11 +22,17 @@ class HttpClient:
         max_retries: int = 2,
         verify_ssl: Union[bool, str] = True,
         allow_redirects: bool = True,
+        retry_statuses: Optional[list] = None,
+        passthrough_statuses: Optional[set] = None,
     ):
         self._base_url = base_url
         self._timeout = timeout
         self._verify_ssl = verify_ssl
         self._allow_redirects = allow_redirects
+        # retry_statuses=None 用默认列表；传 [] 关闭 urllib3 层状态码重试（由调用方自行处理）。
+        # passthrough_statuses 中的状态码不 raise_for_status，原样返回 resp 让调用方读 body。
+        self._retry_statuses = [429, 456, 500, 502, 503, 504] if retry_statuses is None else list(retry_statuses)
+        self._passthrough_statuses = set(passthrough_statuses or ())
         self._session = self._create_session(max_retries)
         if headers:
             self._session.headers.update(headers)
@@ -38,7 +44,7 @@ class HttpClient:
         retry_strategy = Retry(
             total=max_retries,
             backoff_factor=1,
-            status_forcelist=[429, 456, 500, 502, 503, 504],  # 456=Sina限频
+            status_forcelist=self._retry_statuses,  # 默认含 429；456=Sina限频
             allowed_methods=["GET", "POST"],
         )
 
@@ -86,6 +92,8 @@ class HttpClient:
             if 300 <= resp.status_code < 400:
                 log.warning(f"HTTP GET 3xx redirect ({resp.status_code}) refused: {url}")
                 return None
+            if resp.status_code in self._passthrough_statuses:
+                return resp
             resp.raise_for_status()
             return resp
         except requests.exceptions.RequestException as e:
@@ -167,10 +175,17 @@ llm_client = HttpClient(
 
 # 同花顺官方金融数据服务 client（X-api-key 在 app.hithink 按次传入，避免 import 时序问题）
 # allow_redirects=False：鉴权请求禁止跟随 3xx，防自定义头跨域泄露凭据（对齐上游 2026-12-18 安全修复）
+# max_retries=0 + retry_statuses=[]：关闭 urllib3 层重试。上游限额返回 HTTP 429（code=4001，
+# message 区分 rate_limited / daily_limited），urllib3 的 Retry 会按 Retry-After 头睡眠
+# （2.6.3 上限 6 小时）且 raise_for_status 后 body 丢失；改由 app.hithink._get 统一处理
+# （识别 daily_limited 进程级熔断、rate_limited 截断 Retry-After≤30s 退避）。
+# passthrough_statuses={429}：429 原样返回 resp，供 _get 读取 code/message/request_id。
 hithink_client = HttpClient(
     base_url="https://fuyao.aicubes.cn",
     headers={**DEFAULT_HEADERS},
     timeout=15,
-    max_retries=2,
+    max_retries=0,
     allow_redirects=False,
+    retry_statuses=[],
+    passthrough_statuses={429},
 )
